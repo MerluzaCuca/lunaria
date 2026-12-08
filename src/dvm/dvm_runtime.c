@@ -127,6 +127,22 @@ static const char *builtin_name(void)
   return m && m->name ? m->name : "";
 }
 
+/* Does the running builtin carry this method name?  Several methods share one
+ * builtin and tell themselves apart by name, so this runs on every call: the
+ * name's hash is computed once per method and a literal's is a constant, which
+ * leaves one integer compare in the common (mismatching) case instead of a
+ * strcmp per candidate in a chain.  The strcmp only confirms a hash match. */
+static inline __attribute__((always_inline)) bool builtin_is_hashed(uint32_t lit_hash,
+                                                                     const char *lit)
+{
+  struct dvm_method *m = (struct dvm_method *)dvm__builtin_method();
+  if (!m || !m->name) return !*lit;
+  uint32_t h = m->name_hash;
+  if (!h) m->name_hash = h = dvm_fnv1a(m->name) | 1u;
+  return h == (lit_hash | 1u) && !strcmp(m->name, lit);
+}
+#define builtin_is(lit) builtin_is_hashed(dvm_fnv1a(lit), (lit))
+
 
 static dvm_ref coll_new_list(struct dvm *vm, const char *desc);
 static dvm_ref coll_new_map(struct dvm *vm);
@@ -2107,6 +2123,73 @@ static bool s_valueOf_obj(struct dvm *vm, dvm_ref self, const union dvm_value *a
   RETL(dvm__intern(vm, "null"));
 }
 
+/* Float.toString / Double.toString: the shortest digits that read back as the
+ * same value, in decimal for 1e-3 <= |v| < 1e7 ("60.0", "0.001") and in
+ * computerized scientific notation otherwise ("1.0E10", "1.0E-4"). */
+static void box_fp_str(char *buf, size_t sz, double v, bool is_float)
+{
+  if (isnan(v)) {
+    snprintf(buf, sz, "NaN");
+    return;
+  }
+  if (isinf(v)) {
+    snprintf(buf, sz, signbit(v) ? "-Infinity" : "Infinity");
+    return;
+  }
+  if (v == 0) {
+    snprintf(buf, sz, signbit(v) ? "-0.0" : "0.0");
+    return;
+  }
+  char sci[48];
+  const int maxp = is_float ? 9 : 17;
+  for (int prec = 0; prec < maxp; ++prec) {
+    snprintf(sci, sizeof sci, "%.*e", prec, v);
+    const double back = strtod(sci, NULL);
+    if (is_float ? (float)back == (float)v : back == v) break;
+  }
+  /* sci is "[-]d[.ddd]e[+-]XX": split into the digits and the exponent. */
+  char digits[24];
+  size_t nd = 0;
+  const char *c = sci;
+  const bool neg = *c == '-';
+  if (neg) ++c;
+  for (; *c && *c != 'e'; ++c)
+    if (*c != '.' && nd + 1 < sizeof digits) digits[nd++] = *c;
+  digits[nd] = '\0';
+  const int exp10 = *c ? atoi(c + 1) : 0;
+  while (nd > 1 && digits[nd - 1] == '0') digits[--nd] = '\0';
+  char *o = buf, *end = buf + sz - 1;
+  if (neg && o < end) *o++ = '-';
+  const double mag = fabs(v);
+  if (mag >= 1e-3 && mag < 1e7) {
+    if (exp10 >= 0) {
+      for (int k = 0; k <= exp10 && o < end; ++k) *o++ = (size_t)k < nd ? digits[k] : '0';
+      if (o < end) *o++ = '.';
+      if ((size_t)exp10 + 1 >= nd) {
+        if (o < end) *o++ = '0';
+      } else {
+        for (size_t k = (size_t)exp10 + 1; k < nd && o < end; ++k) *o++ = digits[k];
+      }
+    } else {
+      if (o < end) *o++ = '0';
+      if (o < end) *o++ = '.';
+      for (int k = 0; k < -exp10 - 1 && o < end; ++k) *o++ = '0';
+      for (size_t k = 0; k < nd && o < end; ++k) *o++ = digits[k];
+    }
+    *o = '\0';
+  } else {
+    if (o < end) *o++ = digits[0];
+    if (o < end) *o++ = '.';
+    if (nd > 1) {
+      for (size_t k = 1; k < nd && o < end; ++k) *o++ = digits[k];
+    } else if (o < end) {
+      *o++ = '0';
+    }
+    *o = '\0';
+    snprintf(o, (size_t)(buf + sz - o), "E%d", exp10);
+  }
+}
+
 #define S_VALUEOF(name, fmt, expr) \
    static bool name(struct dvm *vm, dvm_ref self, const union dvm_value *args, \
                     int nargs, union dvm_value *out) \
@@ -2119,8 +2202,22 @@ static bool s_valueOf_obj(struct dvm *vm, dvm_ref self, const union dvm_value *a
 
 S_VALUEOF(s_valueOf_int, "%d", ARG(0).i)
 S_VALUEOF(s_valueOf_long, "%lld", (long long)ARG(0).j)
-S_VALUEOF(s_valueOf_float, "%g", (double)ARG(0).f)
-S_VALUEOF(s_valueOf_double, "%g", ARG(0).d)
+static bool s_valueOf_float(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                            int nargs, union dvm_value *out)
+{
+  (void)self; (void)nargs;
+  char buf[48];
+  box_fp_str(buf, sizeof buf, (double)ARG(0).f, true);
+  RETL(dvm_new_string(vm, buf));
+}
+static bool s_valueOf_double(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                             int nargs, union dvm_value *out)
+{
+  (void)self; (void)nargs;
+  char buf[48];
+  box_fp_str(buf, sizeof buf, ARG(0).d, false);
+  RETL(dvm_new_string(vm, buf));
+}
 
 static bool s_valueOf_bool(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                            int nargs, union dvm_value *out)
@@ -2723,7 +2820,6 @@ SB_APPEND_FN(sb_append_char, {
 })
 /* append(float) / append(double) print what Float.toString / Double.toString
  * print ("1.0", "1.0E10"), not printf's %g ("1", "1e+10"). */
-static void box_fp_str(char *buf, size_t sz, double v, bool is_float);
 SB_APPEND_FN(sb_append_float, {
   box_fp_str(buf, sizeof buf, (double)ARG(0).f, true);
   sb_append(vm, self, buf, strlen(buf));
@@ -2897,6 +2993,9 @@ static bool box_init(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   (void)out;
   (void)nargs;
   struct dvm_object *o = dvm__obj(vm, self);
+  if (getenv("LUNARIA_TRACE_BOX"))
+    fprintf(stderr, "[box] init @%x cls=%s slots=%p arg=0x%llx\n", (unsigned)self,
+            o && o->cls ? o->cls->name : "?", o ? (void *)o->slots : NULL, (unsigned long long)ARG(0).ju);
   if (o && o->slots)
     o->slots[0] = box_normalize(o->cls ? o->cls->name : NULL, ARG(0));
   RETV();
@@ -3098,6 +3197,9 @@ static bool box_longValue(struct dvm *vm, dvm_ref self, const union dvm_value *a
   (void)args;
   (void)nargs;
   union dvm_value v = box_get(vm, self);
+  if (getenv("LUNARIA_TRACE_BOX"))
+    fprintf(stderr, "[box] longValue @%x prim=%c value=0x%llx\n", (unsigned)self, box_prim(vm, self),
+            (unsigned long long)v.ju);
   switch (box_prim(vm, self)) {
   case 'J':
     RETJ(v.j);
@@ -3389,22 +3491,6 @@ static bool i_toString(struct dvm *vm, dvm_ref self, const union dvm_value *args
  * Java prints the shortest decimal that reads back as the same value, and
  * always with a fractional part or an exponent.  Widening the precision until
  * the text round-trips is that rule, stated directly. */
-static bool f32_bits_eq(float a, float b)
-{
-  uint32_t x, y;
-  memcpy(&x, &a, sizeof x);
-  memcpy(&y, &b, sizeof y);
-  return x == y;
-}
-
-static bool f64_bits_eq(double a, double b)
-{
-  uint64_t x, y;
-  memcpy(&x, &a, sizeof x);
-  memcpy(&y, &b, sizeof y);
-  return x == y;
-}
-
 static bool f32_ieee_eq(float a, float b)
 {
   uint32_t x, y;
@@ -3414,34 +3500,6 @@ static bool f32_ieee_eq(float a, float b)
   if ((x & 0x7fffffffu) > 0x7f800000u || (y & 0x7fffffffu) > 0x7f800000u)
     return false; /* NaN */
   return x == y;
-}
-
-static void box_fp_str(char *buf, size_t sz, double v, bool is_float)
-{
-  if (isnan(v)) {
-    snprintf(buf, sz, "NaN");
-    return;
-  }
-  if (isinf(v)) {
-    snprintf(buf, sz, signbit(v) ? "-Infinity" : "Infinity");
-    return;
-  }
-  const int maxp = is_float ? 9 : 17;
-  for (int prec = 1; prec <= maxp; ++prec) {
-    snprintf(buf, sz, "%.*g", prec, v);
-    const double back = strtod(buf, NULL);
-    if (is_float ? f32_bits_eq((float)back, (float)v) : f64_bits_eq(back, v))
-      break;
-  }
-  /* "1" is an int in Java's eyes; a float always shows a decimal point. */
-  if (!strpbrk(buf, ".eEnI")) {
-    size_t n = strlen(buf);
-    if (n + 2 < sz) {
-      buf[n] = '.';
-      buf[n + 1] = '0';
-      buf[n + 2] = '\0';
-    }
-  }
 }
 
 static bool f_toString(struct dvm *vm, dvm_ref self, const union dvm_value *args,
@@ -4498,7 +4556,7 @@ static bool regex_region_bound(struct dvm *vm, dvm_ref self, const union dvm_val
   (void)nargs;
   struct rt_regex_matcher *m = matcher_of(vm, self);
   if (!m) RETI(0);
-  RETI(matcher_to_u16(m, !strcmp(builtin_name(), "regionStart") ? m->region_start : m->region_end));
+  RETI(matcher_to_u16(m, builtin_is("regionStart") ? m->region_start : m->region_end));
 }
 
 static bool regex_hitEnd(struct dvm *vm, dvm_ref self,
@@ -5183,6 +5241,64 @@ static bool cl_getClassLoader(struct dvm *vm, dvm_ref self,
   RETL(dvm_get_class_loader(vm, self));
 }
 
+/* BaseDexClassLoader.findResource: the first member of that name in the archives on the loader's own
+ * DexPathList (a DexClassLoader made at run time over a downloaded apk/jar, say).  The process's package
+ * is not on such a loader's path, so the application-wide lookup below never sees these. */
+static bool dex_loader_entry(struct dvm *vm, dvm_ref loader, const char *name,
+                             char *archive, size_t cap)
+{
+  union dvm_value list = {0}, elements = {0};
+  if (!loader || !(dvm_get_field)(vm, loader, "pathList", "Ldalvik/system/DexPathList;", &list) || !list.l ||
+      !(dvm_get_field)(vm, list.l, "dexElements", "[Ldalvik/system/DexPathList$Element;", &elements) ||
+      !elements.l) return false;
+  const uint32_t count = dvm_array_length(vm, elements.l);
+  for (uint32_t i = 0; i < count; ++i) {
+    const dvm_ref element = ((const dvm_ref *)dvm_array_data(vm, elements.l))[i];
+    union dvm_value file = {0}, path = {0};
+    struct arm_zip_metadata meta;
+    if (!(dvm_get_field)(vm, element, "path", "Ljava/io/File;", &file) || !file.l ||
+        !(dvm_get_field)(vm, file.l, "path", "Ljava/lang/String;", &path) || !path.l) continue;
+    const char *archive_path = dvm_string_utf8(vm, path.l);
+    if (archive_path && arm_exec_zip_metadata(archive_path, name, &meta))
+      return snprintf(archive, cap, "%s", archive_path) < (int)cap;
+  }
+  return false;
+}
+
+/* The archive that holds a ClassLoader resource, parent first as ClassLoader.getResource delegates:
+ * the loader's parents, then its own path.  False means the process package (or nothing). */
+static bool loader_resource_archive(struct dvm *vm, dvm_ref loader, const char *name,
+                                    char *archive, size_t cap)
+{
+  if (!loader || loader == vm->application_class_loader || loader == vm->bootstrap_class_loader) return false;
+  union dvm_value parent = {0};
+  (void)(dvm_get_field)(vm, loader, "parent", "Ljava/lang/ClassLoader;", &parent);
+  size_t length = 0;
+  unsigned char *own = arm_exec_asset_read(name, &length);   /* a parent chain that ends at the app */
+  if (own) {
+    free(own);
+    return false;
+  }
+  if (parent.l && loader_resource_archive(vm, parent.l, name, archive, cap)) return true;
+  return dex_loader_entry(vm, loader, name, archive, cap);
+}
+
+static dvm_ref resource_jar_url(struct dvm *vm, const char *archive, const char *path)
+{
+  const size_t need = strlen(archive) + strlen(path) + sizeof "jar:file:!/";
+  char *spec = malloc(need);
+  if (!spec) return 0;
+  snprintf(spec, need, "jar:file:%s!/%s", archive, path);
+  struct dvm_class *uc = dvm__class_by_desc(vm, "Ljava/net/URL;");
+  dvm_ref url = uc ? dvm_new_object(vm, uc) : 0;
+  if (url) {
+    union dvm_value value = { .l = dvm_new_string(vm, spec) };
+    (void)(dvm_set_field)(vm, url, "url", "Ljava/lang/String;", value);
+  }
+  free(spec);
+  return url;
+}
+
 /* ClassLoader.getResourceAsStream: APK/classpath entry as a stream, or null.
  * ServiceLoader reads META-INF/services/<iface> this way; answering unresolved
  * aborted kotlinx.coroutines' static init before the dispatcher existed. */
@@ -5252,6 +5368,29 @@ static dvm_ref classpath_resource_stream(struct dvm *vm, const char *path)
   return result.l;
 }
 
+static bool clsl_getResourceAsStream(struct dvm *vm, dvm_ref self,
+                                     const union dvm_value *args, int nargs,
+                                     union dvm_value *out)
+{
+  const char *name = ARG(0).l ? dvm_string_utf8(vm, ARG(0).l) : NULL;
+  char archive[DVM_PATH_MAX];
+  if (name && *name && self && loader_resource_archive(vm, self, name, archive, sizeof archive)) {
+    size_t length = 0;
+    unsigned char *data = arm_exec_zip_read(archive, name, &length);
+    dvm_ref bytes = data ? dvm_new_array(vm, 'B', "B", (uint32_t)length) : 0;
+    if (bytes && length) memcpy(dvm_array_data(vm, bytes), data, length);
+    free(data);
+    struct dvm_class *c = bytes ? dvm__class_by_desc(vm, "Ljava/io/ByteArrayInputStream;") : NULL;
+    dvm_ref stream = c ? dvm_new_object(vm, c) : 0;
+    if (!stream) RETL(0);
+    (void)(dvm_set_field)(vm, stream, "buf", "[B", (union dvm_value){ .l = bytes });
+    (void)(dvm_set_field)(vm, stream, "pos", "I", (union dvm_value){ .i = 0 });
+    (void)(dvm_set_field)(vm, stream, "count", "I", (union dvm_value){ .i = (int32_t)length });
+    RETL(stream);
+  }
+  return cl_getResourceAsStream(vm, self, args, nargs, out);
+}
+
 static bool cl_class_getResourceAsStream(struct dvm *vm, dvm_ref self,
     const union dvm_value *args,
     int nargs, union dvm_value *out)
@@ -5259,6 +5398,11 @@ static bool cl_class_getResourceAsStream(struct dvm *vm, dvm_ref self,
   (void)nargs;
   char path[DVM_PATH_MAX];
   if (!cl_resource_name(vm, self, ARG(0).l, true, path, sizeof path)) RETL(0);
+  char archive[DVM_PATH_MAX];
+  if (loader_resource_archive(vm, dvm_get_class_loader(vm, self), path, archive, sizeof archive)) {
+    union dvm_value name = { .l = dvm_new_string(vm, path) };
+    return clsl_getResourceAsStream(vm, dvm_get_class_loader(vm, self), &name, 1, out);
+  }
   RETL(classpath_resource_stream(vm, path));
 }
 
@@ -5272,7 +5416,9 @@ static dvm_ref classpath_resource_url(struct dvm *vm, const char *path)
   if (!data) return 0;
   free(data);
 
-  const char *apk = lunaria_apk_mount_path();
+  /* The path the process sees its package at: the same one getApplicationInfo().sourceDir
+   * and /proc/self/maps name, not where the host keeps the file. */
+  const char *apk = lunaria_android_apk_path();
   if (!apk) apk = "";
   const size_t need = strlen(apk) + strlen(path) + sizeof "jar:file:!/";
   char *spec = malloc(need);
@@ -5299,7 +5445,25 @@ static bool cl_getResource(struct dvm *vm, dvm_ref self,
   char path[DVM_PATH_MAX];
   if (!cl_resource_name(vm, self, ARG(0).l, self != 0, path, sizeof path))
     RETL(0);
+  char archive[DVM_PATH_MAX];
+  if (self && loader_resource_archive(vm, dvm_get_class_loader(vm, self), path, archive, sizeof archive))
+    RETL(resource_jar_url(vm, archive, path));
   RETL(classpath_resource_url(vm, path));
+}
+
+/* ClassLoader.getResource(name): names are rooted, never relative to a package (Class.getResource is the
+ * relative form, above). */
+static bool clsl_getResource(struct dvm *vm, dvm_ref self,
+                             const union dvm_value *args, int nargs,
+                             union dvm_value *out)
+{
+  (void)nargs;
+  const char *name = ARG(0).l ? dvm_string_utf8(vm, ARG(0).l) : NULL;
+  char archive[DVM_PATH_MAX];
+  if (!name || !*name) RETL(0);
+  if (self && loader_resource_archive(vm, self, name, archive, sizeof archive))
+    RETL(resource_jar_url(vm, archive, name));
+  RETL(classpath_resource_url(vm, name));
 }
 
 static bool cl_isAssignableFrom(struct dvm *vm, dvm_ref self,
@@ -5510,6 +5674,15 @@ static const struct platform_frame pf_looper_tail[] = {
   PF("android/app/servertransaction/TransactionExecutor", "executeLifecycleState", "TransactionExecutor.java"), \
   PF_EXEC, PF_H
 
+/* Instrumentation.newApplication() builds the Application reflectively, so its class
+ * initializer and constructor run beneath Class.newInstance(). */
+static const struct platform_frame pf_application_new[] = {
+  PF_NATIVE("java/lang/Class", "newInstance", "Class.java"),
+  PF("android/app/AppComponentFactory", "instantiateApplication", "AppComponentFactory.java"),
+  PF("android/app/Instrumentation", "newApplication", "Instrumentation.java"),
+  PF("android/app/LoadedApk", "makeApplication", "LoadedApk.java"),
+  PF_BIND,
+};
 static const struct platform_frame pf_application_attach[] = {
   PF("android/app/Application", "attach", "Application.java"),
   PF("android/app/Instrumentation", "newApplication", "Instrumentation.java"),
@@ -5573,6 +5746,7 @@ struct platform_stack {
 };
 #define PS(n, a, l) { n, a, sizeof a / sizeof a[0], l }
 static const struct platform_stack platform_stacks[] = {
+  PS("application.new", pf_application_new, true),
   PS("application.attach", pf_application_attach, true),
   PS("application.onCreate", pf_application_create, true),
   PS("provider.attach", pf_provider_attach, true),
@@ -5601,7 +5775,7 @@ void dvm_platform_stack(const char *entry)
 static const struct platform_stack *platform_stack_current(void)
 {
   if (g_platform_stack) return g_platform_stack;
-  return &platform_stacks[dvm_on_main_thread() ? 8 : 9];
+  return &platform_stacks[dvm_on_main_thread() ? 9 : 10];
 }
 static unsigned platform_frame_count(const struct platform_stack *s)
 {
@@ -5660,7 +5834,7 @@ void dvm__throwable_capture(struct dvm *vm,dvm_ref throwable)
       strcpy(names,method_name);
       names+=strlen(names)+1;
       trace->frames[i].file=NULL;
-      trace->frames[i].native=false;
+      trace->frames[i].native=(method->access&0x0100u)!=0;   /* ACC_NATIVE: ART prints "(Native Method)" */
       ++i;
     }
   for (unsigned k=0; k<nplatform; ++k,++i) {
@@ -6373,8 +6547,8 @@ static bool pending_reserve(struct dvm *vm)
   return true;
 }
 
-static bool queue_runnable_for(struct dvm *vm, dvm_ref r, bool as_thread,
-                               int64_t delay_ms, dvm_ref looper,
+static bool queue_runnable_when(struct dvm *vm, dvm_ref r, bool as_thread,
+                               uint64_t when, dvm_ref looper,
                                dvm_ref owner, dvm_ref token)
 {
   dvm_ref target_looper = as_thread ? 0 : looper ? looper : looper_main(vm);
@@ -6384,7 +6558,7 @@ static bool queue_runnable_for(struct dvm *vm, dvm_ref r, bool as_thread,
   struct dvm_class *c = r ? dvm_object_class(vm, r) : NULL;
   struct dvm_method *run = c ? dvm_find_method(vm, c, "run", "()V") : NULL;
   if ((!run && !class_extends_proxy(c)) ||
-      (run && !run->has_code && !run->builtin))
+      (run && !dvm_method_runnable(run)))
     return true;   /* nothing to run: done */
   if (!pending_reserve(vm)) {
     /* Only actual allocation failure can reject a post. */
@@ -6395,26 +6569,36 @@ static bool queue_runnable_for(struct dvm *vm, dvm_ref r, bool as_thread,
     return false;
   }
   dvm_pin(vm, r);
-  vm->pending_is_thread[vm->npending] = as_thread;
-  vm->pending_due_ms[vm->npending] =
-    delay_ms > 0 ? dvm__now_ms() + (uint64_t)delay_ms : 0;
-  /* Thread.start has no Looper; Handler.post carries the one it was built
-   * against.  Main-looper posts are stored as 0 so the existing main drain
-   * keeps picking them without comparing against the main Looper every time. */
-  vm->pending_looper[vm->npending] = as_thread ? 0 : looper;
-  /* Who posted it and under which token — Handler.removeCallbacksAndMessages
-   * is defined in terms of exactly these two. */
-  vm->pending_owner[vm->npending] = as_thread ? 0 : owner;
-  vm->pending_token[vm->npending] = as_thread ? 0 : token;
-  vm->pending_threads[vm->npending++] = r;
+  /* Android orders messages by uptime. A zero timestamp prepends even
+   * ahead of other front-of-queue messages. Equal ordinary times are FIFO. */
+  int pos = vm->npending;
+  while (pos && (!when || vm->pending_due_ms[pos - 1] > when)) --pos;
+  if (pos < vm->npending) {
+    size_t n = (size_t)(vm->npending - pos);
+#define SHIFT_PENDING(member) memmove(vm->member + pos + 1, vm->member + pos, n * sizeof *vm->member)
+    SHIFT_PENDING(pending_threads);
+    SHIFT_PENDING(pending_is_thread);
+    SHIFT_PENDING(pending_due_ms);
+    SHIFT_PENDING(pending_looper);
+    SHIFT_PENDING(pending_owner);
+    SHIFT_PENDING(pending_token);
+#undef SHIFT_PENDING
+  }
+  vm->pending_is_thread[pos] = as_thread;
+  vm->pending_due_ms[pos] = when;
+  vm->pending_looper[pos] = as_thread ? 0 : looper;
+  vm->pending_owner[pos] = as_thread ? 0 : owner;
+  vm->pending_token[pos] = as_thread ? 0 : token;
+  vm->pending_threads[pos] = r;
+  ++vm->npending;
   if (target_looper) dvm_gil_notify_for(target_looper);
   if (vm->trace)
-    fprintf(stderr, "[dvm] queue runnable=@%x thread=%d delay=%lld pending=%d\n",
-            r, as_thread ? 1 : 0, (long long)delay_ms, vm->npending);
+    fprintf(stderr, "[dvm] queue runnable=@%x thread=%d when=%lld pending=%d\n",
+            r, as_thread ? 1 : 0, (long long)when, vm->npending);
   else if (dvm__sched_trace_for(c ? c->name : NULL)) {
-    fprintf(stderr, "[sched] queue %s thread=%d delay=%lld pending=%d looper=%u owner=%u\n",
+    fprintf(stderr, "[sched] queue %s thread=%d when=%lld pending=%d looper=%u owner=%u\n",
             c && c->name ? c->name : "?", as_thread ? 1 : 0,
-            (long long)delay_ms, vm->npending, looper, owner);
+            (long long)when, vm->npending, looper, owner);
     for (int i = vm->ncallstack - 1, shown = 0;
          i >= 0 && shown < 6; --i, ++shown) {
       const struct dvm_method *f = vm->callstack[i];
@@ -6424,6 +6608,14 @@ static bool queue_runnable_for(struct dvm *vm, dvm_ref r, bool as_thread,
     }
   }
   return true;
+}
+
+static bool queue_runnable_for(struct dvm *vm, dvm_ref r, bool as_thread,
+                               int64_t delay_ms, dvm_ref looper,
+                               dvm_ref owner, dvm_ref token)
+{
+  uint64_t when = dvm__now_ms() + (delay_ms > 0 ? (uint64_t)delay_ms : 0);
+  return queue_runnable_when(vm, r, as_thread, when, looper, owner, token);
 }
 
 static bool queue_runnable_at(struct dvm *vm, dvm_ref r, bool as_thread,
@@ -6501,19 +6693,36 @@ static void *bytecode_thread_main(void *p)
   dvm_ref self = a->self;
 
   dvm__mark_bytecode_thread();
-  dvm_gil_acquire(vm);
-  /* The process-wide order is DVM GIL outside
-  if (g_live_bytecode_threads > 20 && dvm__env("LUNARIA_TRACE_THREADS")) {
-     struct dvm_class *tc = dvm_object_class(vm, self);
-     fprintf(stderr, "[threads] live=%d starting %s\n", (int)g_live_bytecode_threads, tc && tc->name ? tc->name : "?");
-  }, ARM execution lock inside.
-   * Attaching publishes the Android thread identity under the latter. */
+  /* Attach waits for the ARM execution lock, which a library load holds for as
+   * long as its constructors and JNI_OnLoad run (seconds).  Waiting for it with
+   * the interpreter lock held would stop every Java thread for that long, so
+   * the identity is published first and the interpreter lock taken after. */
   arm_exec_dvm_thread_attach();
+  dvm_gil_acquire(vm);
+  /* The process-wide order is DVM GIL outside, ARM execution lock inside; the
+   * attach above takes only the latter and has returned by now. */
+  if (g_live_bytecode_threads > 20 && dvm__env("LUNARIA_TRACE_THREADS")) {
+    struct dvm_class *tc = dvm_object_class(vm, self);
+    fprintf(stderr, "[threads] live=%d starting %s\n", (int)g_live_bytecode_threads, tc && tc->name ? tc->name : "?");
+  }
   dvm__tstate_reset(vm);
   vm->cur_thread = self;
   a->native_token = arm_exec_jni_thread_token();
   thread_ensure_identity(vm, self);
-  thread_native_publish(vm, self, 1, true);
+  {
+    /* Publishing the name takes the ARM execution lock; do not wait for it with the
+     * interpreter lock held (see arm_exec_dvm_thread_update). */
+    char *name = NULL;
+    union dvm_value value = thread_base_get(vm, self, "name", "Ljava/lang/String;");
+    if (value.l) {
+      const char *utf8 = dvm_string_utf8(vm, value.l);
+      if (utf8) name = strdup(utf8);
+    }
+    const unsigned gil = dvm_gil_unlock_all(vm);
+    arm_exec_dvm_thread_update(a->native_token, name, 1);
+    dvm_gil_relock(vm, gil);
+    free(name);
+  }
   thread_base_set(vm,self,"hostThread","J",(union dvm_value) {
     .ju=luna_os_thread_token()
   });
@@ -6524,7 +6733,7 @@ static void *bytecode_thread_main(void *p)
     if (dvm_is_stopping(vm)) break;
     struct dvm_class *c = dvm_object_class(vm, self);
     struct dvm_method *run = c ? dvm_find_method(vm, c, "run", "()V") : NULL;
-    if (!run || (!run->has_code && !run->builtin)) break;
+    if (!dvm_method_runnable(run)) break;
     union dvm_value ret;
     (void)dvm_call(vm, run, self, NULL, 0, &ret);
     /* A park is not an ending: the thread is blocked inside the platform on
@@ -6603,7 +6812,7 @@ static bool spawn_bytecode_thread(struct dvm *vm, dvm_ref self)
 
   struct dvm_class *c = self ? dvm_object_class(vm, self) : NULL;
   struct dvm_method *run = c ? dvm_find_method(vm, c, "run", "()V") : NULL;
-  if (!run || (!run->has_code && !run->builtin)) {
+  if (!dvm_method_runnable(run)) {
     (void)(dvm_set_field)(vm, self, "alive", "Z", (union dvm_value) {
       .i = 0
     });
@@ -7003,6 +7212,103 @@ unsigned lunaria_cpu_count(void)
   return count;
 }
 
+/* A fixed guest clock per cluster. Limits are from Google's GS101 B0
+ * device tree (gs101-cpu.dtsi and gs101-b0.dts). Linux normalizes CPU
+ * capacity by throughput per MHz times the maximum clock frequency. */
+const char *lunaria_cpu_sysfs_path(unsigned cpu, const char *attribute)
+{
+  enum { ONLINE, CAPACITY, MIN_FREQ, MAX_FREQ, CUR_FREQ, ATTR_COUNT };
+  static const char *const names[ATTR_COUNT] = {
+    "", "cpu_capacity", "cpufreq/cpuinfo_min_freq",
+    "cpufreq/cpuinfo_max_freq", "cpufreq/scaling_cur_freq"
+  };
+  static const struct { unsigned min, max, clock, dmips; } clusters[] = {
+    {300000, 1803000, 1197000, 250}, {400000, 2253000, 1491000, 620},
+    {500000, 2802000, 1826000, 1024}, {1800000, 1800000, 1800000, 1024}
+  };
+  static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+  static char paths[4][ATTR_COUNT][PATH_MAX];
+  unsigned attr;
+  for (attr = 0; attr < ATTR_COUNT; ++attr)
+    if (!strcmp(attribute, names[attr])) break;
+  if (attr == ATTR_COUNT) return NULL;
+  const char *platform = lunaria_android_property("ro.board.platform");
+  unsigned group = 3;
+  if (attr != ONLINE && platform && !strcmp(platform, "gs101"))
+    group = cpu < 4 ? 0 : cpu < 6 ? 1 : 2;
+  char *cached = paths[group][attr];
+  pthread_mutex_lock(&lock);
+  if (!cached[0]) {
+    char name[32], path[PATH_MAX], line[32];
+    if (attr == ONLINE) snprintf(line, sizeof line, "0-%u\n", lunaria_cpu_count() - 1);
+    else {
+      unsigned value = clusters[group].clock;
+      if (attr == MIN_FREQ) value = clusters[group].min;
+      if (attr == MAX_FREQ) value = clusters[group].max;
+      if (attr == CAPACITY) value = group == 3 ? 1024 :
+          (unsigned)((uint64_t)clusters[group].dmips * clusters[group].max / clusters[2].max);
+      snprintf(line, sizeof line, "%u\n", value);
+    }
+    snprintf(name, sizeof name, "syscpu-%u-%u", group, attr);
+    if (luna_temp_path(path, sizeof path, name)) goto failed;
+    FILE *f = luna_file_fopen(path, "w");
+    if (!f) goto failed;
+    int error = fputs(line, f) < 0;
+    if (fclose(f) || error) goto failed;
+    memcpy(cached, path, strlen(path) + 1);
+  }
+  pthread_mutex_unlock(&lock);
+  return cached;
+failed:
+  pthread_mutex_unlock(&lock);
+  return NULL;
+}
+
+/* Both ABIs run on the configured SoC. Linux prints the features of the
+ * calling task's execution mode and the MIDR part of each physical CPU. */
+const char *lunaria_cpuinfo_path(int arm64)
+{
+  static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+  static char paths[2][PATH_MAX];
+  char *cached = paths[arm64 != 0];
+  pthread_mutex_lock(&lock);
+  if (!cached[0]) {
+    char path[PATH_MAX];
+    const char *name = arm64 ? "proc-cpuinfo64" : "proc-cpuinfo";
+    if (luna_temp_path(path, sizeof path, name)) goto failed;
+    FILE *f = luna_file_fopen(path, "w");
+    if (!f) goto failed;
+    const char *platform = lunaria_android_property("ro.board.platform");
+    unsigned count = lunaria_cpu_count();
+    for (unsigned i = 0; i < count; ++i) {
+      unsigned part = 0xd0b; /* Cortex-A76 fallback */
+      if (platform && !strcmp(platform, "gs101"))
+        part = i < 4 ? 0xd05 : (i < 6 ? 0xd0b : 0xd44);
+      else if (platform && !strcmp(platform, "gs201"))
+        part = i < 4 ? 0xd05 : (i < 6 ? 0xd41 : 0xd44);
+      else if (platform && !strcmp(platform, "exynos2100"))
+        part = i < 4 ? 0xd05 : (i < 7 ? 0xd41 : 0xd44);
+      fprintf(f, "processor\t: %u\n", i);
+      if (!arm64) fputs("model name\t: ARMv8 Processor rev 0 (v8l)\n", f);
+      fprintf(f, "BogoMIPS\t: 38.40\nFeatures\t: %s\n"
+                 "CPU implementer\t: 0x41\nCPU architecture: 8\n"
+                 "CPU variant\t: 0x3\nCPU part\t: 0x%03x\nCPU revision\t: 0\n\n",
+              arm64 ? "fp asimd evtstrm aes pmull sha1 sha2 crc32"
+                    : "swp half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt lpae",
+              part);
+    }
+    int error = ferror(f);
+    if (fclose(f) || error) goto failed;
+    memcpy(cached, path, strlen(path) + 1);
+  }
+  pthread_mutex_unlock(&lock);
+  return cached;
+failed:
+  pthread_mutex_unlock(&lock);
+  return NULL;
+}
+
+
 static bool runtime_availableProcessors(struct dvm *vm, dvm_ref self,
                                         const union dvm_value *args, int nargs,
                                         union dvm_value *out)
@@ -7093,56 +7399,46 @@ static dvm_ref looper_main(struct dvm *vm);
  * dropped the Runnable, so anything that delivered its result through the main
  * looper — Volley's ExecutorDelivery, every SDK callback built on it — was
  * silently never delivered. */
-static bool h_post_token(struct dvm *vm, dvm_ref self,
-                         const union dvm_value *args, int nargs,
-                         dvm_ref token, union dvm_value *out)
+static bool h_post_when(struct dvm *vm, dvm_ref handler, dvm_ref runnable,
+                        dvm_ref token, uint64_t when, union dvm_value *out)
 {
-  dvm_ref r = ARG(0).l;
-  if (!r) RETI(0);
-  /* postDelayed(r, ms) — the delay is the whole point of the call: it is how
-   * a caller says "unless something cancels me first".  Running it straight
-   * away made every such timeout beat the work it was guarding. */
-  int64_t delay = (nargs > 1) ? ARG(1).j : 0;
-  dvm_ref looper = 0;
-  if (self) {
-    union dvm_value lv = { 0 };
-    (void)(dvm_get_field)(vm, self, "looper", "Landroid/os/Looper;", &lv);
-    looper = lv.l;
-  }
-  /* Main-looper posts stay on the main drain (tag 0).  Anything else is only
-   * visible to that Looper's loop(). */
-  if (looper && looper == looper_main(vm))
-    looper = 0;
-  RETI(queue_runnable_for(vm, r, false, delay, looper, self, token));
+  if (!runnable) RETI(0);
+  union dvm_value lv = { 0 };
+  (void)(dvm_get_field)(vm, handler, "looper", "Landroid/os/Looper;", &lv);
+  dvm_ref looper = lv.l == looper_main(vm) ? 0 : lv.l;
+  RETI(queue_runnable_when(vm, runnable, false, when, looper, handler, token));
 }
 
 static bool h_post(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                    int nargs, union dvm_value *out)
 {
-  return h_post_token(vm, self, args, nargs, 0, out);
+  int64_t delay = nargs > 1 ? ARG(1).j : 0;
+  return h_post_when(vm, self, ARG(0).l, 0,
+                     dvm__now_ms() + (delay > 0 ? (uint64_t)delay : 0), out);
+}
+
+static bool h_postFront(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                        int nargs, union dvm_value *out)
+{
+  return h_post_when(vm, self, ARG(0).l, 0, 0, out);
 }
 
 static bool h_postAtTime(struct dvm *vm, dvm_ref self,
                          const union dvm_value *args, int nargs,
                          union dvm_value *out)
 {
-  /* Handler deadlines use the same monotonic clock as uptimeMillis. */
   int64_t when = ARG(nargs > 2 ? 2 : 1).j;
-  uint64_t now = dvm__now_ms();
-  union dvm_value two[2] = { ARG(0), { .j = 0 } };
-  if (when > 0 && (uint64_t)when > now)
-    two[1].j = (int64_t)((uint64_t)when - now);
-  return h_post_token(vm, self, two, 2, nargs > 2 ? ARG(1).l : 0, out);
+  return h_post_when(vm, self, ARG(0).l, nargs > 2 ? ARG(1).l : 0,
+                     when > 0 ? (uint64_t)when : 0, out);
 }
 
-/* postDelayed(r, token, ms). */
 static bool h_postDelayedToken(struct dvm *vm, dvm_ref self,
                                const union dvm_value *args, int nargs,
                                union dvm_value *out)
 {
-  (void)nargs;
-  union dvm_value two[2] = { ARG(0), ARG(2) };
-  return h_post_token(vm, self, two, 2, ARG(1).l, out);
+  int64_t delay = ARG(2).j;
+  return h_post_when(vm, self, ARG(0).l, ARG(1).l,
+                     dvm__now_ms() + (delay > 0 ? (uint64_t)delay : 0), out);
 }
 
 static bool h_hasCallbacks(struct dvm *vm, dvm_ref self,
@@ -11375,10 +11671,10 @@ static bool currency_value(struct dvm *vm, dvm_ref self,
   (void)(dvm_get_field)(vm, self, "code", "Ljava/lang/String;", &code);
   const struct currency_data *data = &currency_data[index.i];
   const char *name = builtin_name();
-  if (!strcmp(name, "getDefaultFractionDigits"))
+  if (dvm_streq(name,"getDefaultFractionDigits"))
     RETI(!strcmp(data->code, "XXX") ? -1 : data->digits);
-  if (!strcmp(name, "getNumericCode")) RETI(data->numeric);
-  if (!strcmp(name, "getNumericCodeAsString")) {
+  if (dvm_streq(name,"getNumericCode")) RETI(data->numeric);
+  if (dvm_streq(name,"getNumericCodeAsString")) {
     char text[4];
     snprintf(text, sizeof text, "%03d", data->numeric);
     RETL(dvm_new_string(vm, text));
@@ -11827,7 +12123,7 @@ static bool size_get(struct dvm *vm, dvm_ref self, const union dvm_value *args,
 {
   (void)args; (void)nargs;
   union dvm_value v = { 0 };
-  (void)(dvm_get_field)(vm, self, !strcmp(builtin_name(), "getWidth") ? "width" : "height",
+  (void)(dvm_get_field)(vm, self, builtin_is("getWidth") ? "width" : "height",
                       "I", &v);
   RETI(v.i);
 }
@@ -12760,9 +13056,9 @@ static bool uri_isHierarchical(struct dvm *vm, dvm_ref self,
   if (!uri_str_load(vm, self, &u)) RETI(0);
   const char *name = builtin_name();
   bool r;
-  if (!strcmp(name, "isRelative")) r = u.ssi < 0;
-  else if (!strcmp(name, "isAbsolute")) r = u.ssi >= 0;
-  else if (!strcmp(name, "isOpaque")) r = !uri_str_hierarchical(&u);
+  if (dvm_streq(name,"isRelative")) r = u.ssi < 0;
+  else if (dvm_streq(name,"isAbsolute")) r = u.ssi >= 0;
+  else if (dvm_streq(name,"isOpaque")) r = !uri_str_hierarchical(&u);
   else r = uri_str_hierarchical(&u);
   uri_str_free(&u);
   RETI(r);
@@ -12804,7 +13100,7 @@ static bool uri_path_segments(struct dvm *vm, dvm_ref self,
 {
   (void)args;
   (void)nargs;
-  const bool last = !strcmp(builtin_name(), "getLastPathSegment");
+  const bool last = builtin_is("getLastPathSegment");
   struct uri_str u;
   if (!uri_str_load(vm, self, &u)) RETL(0);
   dvm_ref list = last ? 0 : coll_new_list(vm, "Ljava/util/ArrayList;");
@@ -12935,8 +13231,8 @@ static bool uri_getQueryParameter(struct dvm *vm, dvm_ref self,
                                   union dvm_value *out)
 {
   const char *name = builtin_name();
-  const bool boolean = !strcmp(name, "getBooleanQueryParameter");
-  const bool all = !strcmp(name, "getQueryParameters");
+  const bool boolean = dvm_streq(name,"getBooleanQueryParameter");
+  const bool all = dvm_streq(name,"getQueryParameters");
   struct uri_str u;
   long qb = 0, qe = 0;
   bool has_query;
@@ -13186,7 +13482,7 @@ static bool urib_appendPath(struct dvm *vm, dvm_ref self, const union dvm_value 
                             int nargs, union dvm_value *out)
 {
   (void)nargs;
-  const bool encoded = !strcmp(builtin_name(), "appendEncodedPath");
+  const bool encoded = builtin_is("appendEncodedPath");
   const char *arg = ARG(0).l ? dvm_string_utf8(vm, ARG(0).l) : NULL;
   char *seg = !arg ? strdup("null") : encoded ? strdup(arg)
               : uri_encode_str(arg, NULL);
@@ -13400,7 +13696,7 @@ static bool content_uris_append(struct dvm *vm,dvm_ref self,const union dvm_valu
 {
   (void)self;
   (void)nargs;
-  bool builder=!strcmp(builtin_name(),"appendId");
+  bool builder=builtin_is("appendId");
   char number[32];
   snprintf(number,sizeof number,"%" PRId64,ARG(1).j);
   union dvm_value target= {.l=ARG(0).l};
@@ -13916,6 +14212,8 @@ static const struct rt_method rt_display[] = {
   M("getRotation", "()I", display_getRotation),
   M("getOrientation", "()I", display_getRotation),
   M("getState", "()I", ret_zero),
+  /* Rectangular panel: no corner is rounded (the API answers null then). */
+  M("getRoundedCorner", "(I)Landroid/view/RoundedCorner;", ret_null),
   M("getSize", "(Landroid/graphics/Point;)V", display_getSize),
   M("getRealSize", "(Landroid/graphics/Point;)V", display_getSize),
   M_END,
@@ -14159,7 +14457,7 @@ static bool l_rotate(struct dvm *vm, dvm_ref self,
   (void)nargs;
   const uint64_t x = (uint64_t)ARG(0).j;
   unsigned d = (unsigned)ARG(1).i & 63u;
-  if (!strcmp(builtin_name(), "rotateRight")) d = (64 - d) & 63u;
+  if (builtin_is("rotateRight")) d = (64 - d) & 63u;
   RETJ((int64_t)(d ? (x << d) | (x >> (64 - d)) : x));
 }
 
@@ -14320,8 +14618,8 @@ static bool fp_class(struct dvm *vm, dvm_ref self,
     v = sig && sig[1] == 'F' ? (double)ARG(0).f : ARG(0).d;
   }
   const char *n = builtin_name();
-  if (!strcmp(n, "isNaN")) RETI(isnan(v));
-  if (!strcmp(n, "isInfinite")) RETI(isinf(v));
+  if (dvm_streq(n,"isNaN")) RETI(isnan(v));
+  if (dvm_streq(n,"isInfinite")) RETI(isinf(v));
   RETI(isfinite(v));
 }
 
@@ -14349,13 +14647,13 @@ static bool fp_bits(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                     int nargs, union dvm_value *out)
 {
   const char *n = builtin_name();
-  if (!strcmp(n, "intBitsToFloat")) {
+  if (dvm_streq(n,"intBitsToFloat")) {
     float f;
     uint32_t b = (uint32_t)ARG(0).i;
     memcpy(&f, &b, sizeof f);
     RETF(f);
   }
-  if (!strcmp(n, "longBitsToDouble")) {
+  if (dvm_streq(n,"longBitsToDouble")) {
     double d;
     uint64_t b = (uint64_t)ARG(0).j;
     memcpy(&d, &b, sizeof d);
@@ -14363,11 +14661,11 @@ static bool fp_bits(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   }
   bool is_float;
   double v = fp_arg(vm, self, args, nargs, 0, &is_float);
-  if (!strcmp(n, "floatToIntBits")) RETI((int32_t)java_f2bits((float)v, false));
-  if (!strcmp(n, "floatToRawIntBits"))
+  if (dvm_streq(n,"floatToIntBits")) RETI((int32_t)java_f2bits((float)v, false));
+  if (dvm_streq(n,"floatToRawIntBits"))
     RETI((int32_t)java_f2bits(ARG(0).f, true));
-  if (!strcmp(n, "doubleToLongBits")) RETJ((int64_t)java_d2bits(v, false));
-  if (!strcmp(n, "doubleToRawLongBits"))
+  if (dvm_streq(n,"doubleToLongBits")) RETJ((int64_t)java_d2bits(v, false));
+  if (dvm_streq(n,"doubleToRawLongBits"))
     RETJ((int64_t)java_d2bits(ARG(0).d, true));
   /* hashCode(): floatToIntBits(v), or the two halves of doubleToLongBits
    * xor-ed together. */
@@ -14394,11 +14692,11 @@ static bool fp_minmax(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   double b = fp_arg(vm, self, args, nargs, 1, &is_float);
   const char *n = builtin_name();
   double r;
-  if (!strcmp(n, "sum")) {
+  if (dvm_streq(n,"sum")) {
     r = is_float ? (double)((float)a + (float)b) : a + b;
   } else if (isnan(a) || isnan(b)) {
     r = NAN;
-  } else if (!strcmp(n, "max")) {
+  } else if (dvm_streq(n,"max")) {
     r = java_fp_compare(a, b) >= 0 ? a : b;
   } else {
     r = java_fp_compare(a, b) <= 0 ? a : b;
@@ -15303,7 +15601,7 @@ static bool decimal_component(struct dvm *vm, dvm_ref self,
 {
   (void)args;
   (void)nargs;
-  bool scale = !strcmp(builtin_name(), "scale");
+  bool scale = builtin_is("scale");
   return (dvm_get_field)(vm, self, scale ? "scale" : "unscaled",
                        scale ? "I" : "Ljava/math/BigInteger;", out);
 }
@@ -15584,7 +15882,7 @@ static bool decimal_addsub(struct dvm *vm, dvm_ref self, const union dvm_value *
   BIGNUM *x, *y;
   int32_t scale;
   if (!decimal_align(vm, self, ARG(0).l, &x, &y, &scale)) return false;
-  const bool sub = !strcmp(builtin_name(), "subtract");
+  const bool sub = builtin_is("subtract");
   union dvm_value integer = {0};
   bool good = (sub ? BN_sub(x, x, y) : BN_add(x, x, y)) &&
               bigint_bn_result(vm, x, &integer) &&
@@ -15628,7 +15926,7 @@ static bool decimal_negate(struct dvm *vm, dvm_ref self, const union dvm_value *
   BIGNUM *x;
   int32_t scale;
   if (!decimal_parts(vm, self, &x, &scale)) return false;
-  if (!strcmp(builtin_name(), "abs")) BN_set_negative(x, 0);
+  if (builtin_is("abs")) BN_set_negative(x, 0);
   else if (!BN_is_zero(x)) BN_set_negative(x, !BN_is_negative(x));
   union dvm_value integer = {0};
   bool good = bigint_bn_result(vm, x, &integer) && decimal_new(vm, integer.l, scale, out);
@@ -15656,7 +15954,7 @@ static bool decimal_toString(struct dvm *vm, dvm_ref self, const union dvm_value
   int32_t scale;
   char *digits = decimal_digits(vm, self, &scale);
   if (!digits) return false;
-  const bool plain = !strcmp(builtin_name(), "toPlainString");
+  const bool plain = builtin_is("toPlainString");
   const bool neg = digits[0] == '-';
   const char *mag = digits + neg;
   const int64_t n = (int64_t)strlen(mag);
@@ -15724,7 +16022,7 @@ static bool decimal_toReal(struct dvm *vm, dvm_ref self, const union dvm_value *
     dvm__throw(vm, "java/lang/OutOfMemoryError", "BigDecimal");
     return false;
   }
-  if (!strcmp(builtin_name(), "floatValue")) {
+  if (builtin_is("floatValue")) {
     const float f = strtof(text, NULL);
     uint32_t bits;
     memcpy(&bits, &f, 4);
@@ -15772,7 +16070,7 @@ static bool decimal_integral_value(struct dvm *vm,dvm_ref self,
       return false;
     }
   }
-  if(!strcmp(builtin_name(),"intValue")) {
+  if(builtin_is("intValue")) {
     uint32_t word=(uint32_t)bits;
     memcpy(&out->i,&word,sizeof word);
   } else memcpy(&out->j,&bits,sizeof bits);
@@ -15948,8 +16246,8 @@ static bool decimal_move_point(struct dvm *vm, dvm_ref self, const union dvm_val
 {
   (void)nargs;
   const char *name = builtin_name();
-  int64_t delta = !strcmp(name, "movePointRight") ? -(int64_t)ARG(0).i : (int64_t)ARG(0).i;
-  if (!strcmp(name, "scaleByPowerOfTen")) delta = -(int64_t)ARG(0).i;
+  int64_t delta = dvm_streq(name,"movePointRight") ? -(int64_t)ARG(0).i : (int64_t)ARG(0).i;
+  if (dvm_streq(name,"scaleByPowerOfTen")) delta = -(int64_t)ARG(0).i;
   union dvm_value unscaled = {0}, scale = {0};
   (void)(dvm_get_field)(vm, self, "unscaled", "Ljava/math/BigInteger;", &unscaled);
   (void)(dvm_get_field)(vm, self, "scale", "I", &scale);
@@ -15960,7 +16258,7 @@ static bool decimal_move_point(struct dvm *vm, dvm_ref self, const union dvm_val
   }
   dvm_ref result;
   /* A moved point never leaves a negative scale: movePoint* normalises to >= 0. */
-  if (next < 0 && strcmp(name, "scaleByPowerOfTen")) {
+  if (next < 0 && !dvm_streq(name,"scaleByPowerOfTen")) {
     union dvm_value set = { .i = 0 }, rounded = {0};
     if (!decimal_new(vm, unscaled.l, (int)next, &rounded)) return false;
     return decimal_setScale(vm, rounded.l, &set, 1, out);
@@ -16031,7 +16329,7 @@ static bool decimal_min_max(struct dvm *vm, dvm_ref self, const union dvm_value 
   (void)nargs;
   union dvm_value c = {0};
   if (!decimal_compareTo(vm, self, args, 1, &c)) return false;
-  const bool want_max = !strcmp(builtin_name(), "max");
+  const bool want_max = builtin_is("max");
   RETL((want_max ? c.i >= 0 : c.i <= 0) ? self : ARG(0).l);
 }
 
@@ -16224,7 +16522,7 @@ static bool bigint_arith(struct dvm *vm, dvm_ref self,
     BN_free(a);
     return false;
   }
-  if (!strcmp(name, "min") || !strcmp(name, "max")) {
+  if (dvm_streq(name,"min") || dvm_streq(name,"max")) {
     bool first = name[1] == 'i' ? BN_cmp(a, b) <= 0 : BN_cmp(a, b) >= 0;
     out->l = first ? self : ARG(0).l;
     BN_free(b);
@@ -16234,24 +16532,24 @@ static bool bigint_arith(struct dvm *vm, dvm_ref self,
   BIGNUM *r = BN_new();
   BN_CTX *ctx = BN_CTX_new();
   bool ok = r && ctx;
-  if (ok && (!strcmp(name, "divide") || !strcmp(name, "remainder"))) {
+  if (ok && (dvm_streq(name,"divide") || dvm_streq(name,"remainder"))) {
     if (BN_is_zero(b)) {
       dvm__throw(vm, "java/lang/ArithmeticException", "BigInteger divide by zero");
       ok = false;
-    } else if (!strcmp(name, "divide")) ok = BN_div(r, NULL, a, b, ctx);
+    } else if (dvm_streq(name,"divide")) ok = BN_div(r, NULL, a, b, ctx);
     else ok = BN_div(NULL, r, a, b, ctx);
-  } else if (ok && !strcmp(name, "mod")) {
+  } else if (ok && dvm_streq(name,"mod")) {
     if (BN_is_zero(b) || BN_is_negative(b)) {
       dvm__throw(vm, "java/lang/ArithmeticException", "BigInteger: modulus not positive");
       ok = false;
     } else ok = BN_nnmod(r, a, b, ctx);
-  } else if (ok && !strcmp(name, "gcd")) ok = BN_gcd(r, a, b, ctx);
-  else if (ok && !strcmp(name, "subtract")) ok = BN_sub(r, a, b);
-  else if (ok && !strcmp(name, "add")) ok = BN_add(r, a, b);
+  } else if (ok && dvm_streq(name,"gcd")) ok = BN_gcd(r, a, b, ctx);
+  else if (ok && dvm_streq(name,"subtract")) ok = BN_sub(r, a, b);
+  else if (ok && dvm_streq(name,"add")) ok = BN_add(r, a, b);
   else if (ok) {
     BN_free(r);
-    r = bn_bitop(a, b, !strcmp(name, "and") ? '&' : !strcmp(name, "or") ? '|' :
-                 !strcmp(name, "xor") ? '^' : 'n');
+    r = bn_bitop(a, b, dvm_streq(name,"and") ? '&' : dvm_streq(name,"or") ? '|' :
+                 dvm_streq(name,"xor") ? '^' : 'n');
     ok = r != NULL;
   }
   bool good = ok ? bigint_out(vm, r, out) : (BN_free(r), false);
@@ -16269,7 +16567,7 @@ static bool bigint_unary(struct dvm *vm, dvm_ref self,
   (void)nargs;
   BIGNUM *a = bigint_bn(vm, self);
   if (!a) return false;
-  if (!strcmp(builtin_name(), "negate")) {
+  if (builtin_is("negate")) {
     if (!BN_is_zero(a)) BN_set_negative(a, !BN_is_negative(a));
   } else {                                       /* not: -x - 1 */
     BN_set_negative(a, BN_is_zero(a) ? 1 : !BN_is_negative(a));
@@ -16412,7 +16710,7 @@ static bool bigint_shift(struct dvm *vm, dvm_ref self,
 {
   (void)nargs;
   int64_t n = ARG(0).i;
-  bool left = !strcmp(builtin_name(), "shiftLeft");
+  bool left = builtin_is("shiftLeft");
   if (n < 0) {
     left = !left;
     n = -n;
@@ -16457,7 +16755,7 @@ static bool bigint_bit(struct dvm *vm, dvm_ref self,
   }
   BIGNUM *a = bigint_bn(vm, self);
   if (!a) return false;
-  if (!strcmp(name, "testBit")) {
+  if (dvm_streq(name,"testBit")) {
     bool set;
     if (!BN_is_negative(a)) set = BN_is_bit_set(a, n);
     else {
@@ -16486,7 +16784,7 @@ static bool bigint_bit_info(struct dvm *vm, dvm_ref self,
   BIGNUM *a = bigint_bn(vm, self);
   if (!a) return false;
   int result = 0;
-  if (!strcmp(builtin_name(), "getLowestSetBit")) {
+  if (builtin_is("getLowestSetBit")) {
     if (BN_is_zero(a)) result = -1;
     else while (!BN_is_bit_set(a, result)) ++result;
   } else {                                        /* bitCount: bits unlike the sign */
@@ -17035,6 +17333,92 @@ static const struct rt_method rt_pair[] = {
   M_END,
 };
 
+/* android.util.Property<T,V>, FloatProperty<T> and IntProperty<T>.  They are
+ * boot-classpath classes: an app's dex carries only compile-time stubs for
+ * them (their <clinit> throws NoClassDefFoundError), so the platform has to
+ * provide the real ones or inflating any widget that animates a property
+ * (Material's FocusRingDrawable) fails. */
+static bool property_typed_init(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                                const char *box, union dvm_value *out)
+{
+  (void)out;
+  struct dvm_class *c = dvm__class_by_desc(vm, box);
+  union dvm_value type = { .l = c ? class_object_for(vm, c) : 0 };
+  union dvm_value name = { .l = args[0].l };
+  (void)(dvm_set_field)(vm, self, "type", "Ljava/lang/Class;", type);
+  (void)(dvm_set_field)(vm, self, "name", "Ljava/lang/String;", name);
+  RETV();
+}
+static bool float_property_init(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                                int nargs, union dvm_value *out)
+{
+  (void)nargs;
+  return property_typed_init(vm, self, args, "Ljava/lang/Float;", out);
+}
+static bool int_property_init(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                              int nargs, union dvm_value *out)
+{
+  (void)nargs;
+  return property_typed_init(vm, self, args, "Ljava/lang/Integer;", out);
+}
+static bool property_isReadOnly(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                                int nargs, union dvm_value *out)
+{
+  (void)vm; (void)self; (void)args; (void)nargs;
+  RETI(0);
+}
+static bool property_set(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                         int nargs, union dvm_value *out)
+{
+  (void)args; (void)nargs; (void)out;
+  union dvm_value name = { 0 };
+  (void)(dvm_get_field)(vm, self, "name", "Ljava/lang/String;", &name);
+  char msg[256];
+  snprintf(msg, sizeof msg, "Property %s is read-only",
+           name.l ? dvm_string_utf8(vm, name.l) : "");
+  dvm__throw(vm, "java/lang/UnsupportedOperationException", msg);
+  return false;
+}
+/* FloatProperty.set(T, Float) unboxes and calls setValue(T, float). */
+static bool float_property_set(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                               int nargs, union dvm_value *out)
+{
+  (void)nargs; (void)out;
+  union dvm_value a[2] = { { .l = ARG(0).l }, { 0 } }, f = { 0 }, ignored = { 0 };
+  if (!ARG(1).l) {
+    dvm__throw(vm, "java/lang/NullPointerException", "value");
+    return false;
+  }
+  if (!am_vcall(vm, ARG(1).l, "floatValue", "()F", NULL, 0, &f)) return false;
+  a[1].f = f.f;
+  return am_vcall(vm, self, "setValue", "(Ljava/lang/Object;F)V", a, 2, &ignored);
+}
+static bool int_property_set(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                             int nargs, union dvm_value *out)
+{
+  (void)nargs; (void)out;
+  union dvm_value a[2] = { { .l = ARG(0).l }, { 0 } }, n = { 0 }, ignored = { 0 };
+  if (!ARG(1).l) {
+    dvm__throw(vm, "java/lang/NullPointerException", "value");
+    return false;
+  }
+  if (!am_vcall(vm, ARG(1).l, "intValue", "()I", NULL, 0, &n)) return false;
+  a[1].i = n.i;
+  return am_vcall(vm, self, "setValue", "(Ljava/lang/Object;I)V", a, 2, &ignored);
+}
+static const struct rt_method rt_float_property[] = {
+  M("<init>", "(Ljava/lang/String;)V", float_property_init),
+  M("set", "(Ljava/lang/Object;Ljava/lang/Float;)V", float_property_set),
+  { "setValue", "(Ljava/lang/Object;F)V", NULL, DEX_ACC_ABSTRACT },
+  M_END,
+};
+static const struct rt_method rt_int_property[] = {
+  M("<init>", "(Ljava/lang/String;)V", int_property_init),
+  M("set", "(Ljava/lang/Object;Ljava/lang/Integer;)V", int_property_set),
+  { "setValue", "(Ljava/lang/Object;I)V", NULL, DEX_ACC_ABSTRACT },
+  M_END,
+};
+
 static bool osf_init(struct dvm *vm, dvm_ref self,
                      const union dvm_value *args, int nargs,
                      union dvm_value *out)
@@ -17153,6 +17537,7 @@ static const struct rt_method rt_service_loader[] = {
 };
 
 static const char *const rt_comparable_ifaces[] = { "Ljava/lang/Comparable;", NULL };
+static const char *const rt_uri_ifaces[] = { "Landroid/os/Parcelable;", "Ljava/lang/Comparable;", NULL };
 
 static const struct rt_method rt_throwable[] = {
   M("<init>", "()V", th_init),
@@ -18285,12 +18670,12 @@ static bool deque_descending_op(struct dvm *vm,dvm_ref self,
   struct rt_list *list=list_of(vm,target.l);
   int32_t index=rt_get_int(vm,self,"index"),last=rt_get_int(vm,self,"last");
   const char *name=builtin_name();
-  if (!strcmp(name,"hasNext")) RETI(index>=0);
+  if (dvm_streq(name,"hasNext")) RETI(index>=0);
   if (list && list->mod_count!=(uint32_t)rt_get_int(vm,self,"expected")) {
     dvm__throw(vm,"java/util/ConcurrentModificationException",NULL);
     return false;
   }
-  if (!strcmp(name,"next")) {
+  if (dvm_streq(name,"next")) {
     if (!list || index<0 || (uint32_t)index>=list->size) {
       dvm__throw(vm,"java/util/NoSuchElementException",NULL);
       return false;
@@ -18409,15 +18794,15 @@ static bool list_itr_op(struct dvm *vm, dvm_ref self, const union dvm_value *arg
   struct dvm_class *target = dvm_object_class(vm, it.target);
   if (target && !strncmp(target->desc, "Ljava/lang/System$Environment",
                          sizeof "Ljava/lang/System$Environment" - 1) &&
-      (!strcmp(n, "remove") || !strcmp(n, "set") || !strcmp(n, "add"))) {
+      (dvm_streq(n,"remove") || dvm_streq(n,"set") || dvm_streq(n,"add"))) {
     dvm__throw(vm, "java/lang/UnsupportedOperationException", NULL);
     return false;
   }
-  if (!strcmp(n, "hasNext")) RETI(it.cursor < size);
-  if (!strcmp(n, "hasPrevious")) RETI(it.cursor > 0);
-  if (!strcmp(n, "nextIndex")) RETI(it.cursor);
-  if (!strcmp(n, "previousIndex")) RETI(it.cursor - 1);
-  if (!strcmp(n, "next") || !strcmp(n, "previous")) {
+  if (dvm_streq(n,"hasNext")) RETI(it.cursor < size);
+  if (dvm_streq(n,"hasPrevious")) RETI(it.cursor > 0);
+  if (dvm_streq(n,"nextIndex")) RETI(it.cursor);
+  if (dvm_streq(n,"previousIndex")) RETI(it.cursor - 1);
+  if (dvm_streq(n,"next") || dvm_streq(n,"previous")) {
     const bool fwd = n[0] == 'n';
     const int32_t i = fwd ? it.cursor : it.cursor - 1;
     if (i < 0 || i >= size) {
@@ -18429,7 +18814,7 @@ static bool list_itr_op(struct dvm *vm, dvm_ref self, const union dvm_value *arg
     list_itr_store(vm, self, fwd ? i + 1 : i, i);
     RETL(item.l);
   }
-  if (!strcmp(n, "remove") || !strcmp(n, "set")) {
+  if (dvm_streq(n,"remove") || dvm_streq(n,"set")) {
     if (it.last < 0 || it.last >= size) {
       dvm__throw(vm, "java/lang/IllegalStateException", NULL);
       return false;
@@ -18444,7 +18829,7 @@ static bool list_itr_op(struct dvm *vm, dvm_ref self, const union dvm_value *arg
     list_itr_store(vm, self, it.last < it.cursor ? it.cursor - 1 : it.cursor, -1);
     RETV();
   }
-  if (!strcmp(n, "add")) {
+  if (dvm_streq(n,"add")) {
     union dvm_value a[2] = { { .i = it.cursor }, { .l = ARG(0).l } };
     union dvm_value ignored = { 0 };
     if (!list_virtual(vm,it.target,"add","(ILjava/lang/Object;)V",a,2,&ignored)) return false;
@@ -18624,9 +19009,14 @@ static bool tu_lastIndexOf(struct dvm *vm, dvm_ref self,
   const char *hay = sdata(vm, ARG(0).l, &hn);
   if (!hay) RETI(-1);
   int ch = nargs > 1 ? (int)(ARG(1).u & 0xffff) : 0;
-  int32_t from = nargs > 2 ? ARG(2).i : (int32_t)hn - 1;
+  /* (seq, ch, last) searches backwards from last; (seq, ch, start, last)
+   * stops at start as well. */
+  int32_t start = nargs > 3 ? ARG(2).i : 0;
+  int32_t from = nargs > 3 ? ARG(3).i : nargs > 2 ? ARG(2).i : (int32_t)hn - 1;
+  if (from < 0) RETI(-1);
   if (from >= (int32_t)hn) from = (int32_t)hn - 1;
-  for (int32_t i = from; i >= 0; --i)
+  if (start < 0) start = 0;
+  for (int32_t i = from; i >= start; --i)
     if ((unsigned char)hay[i] == (unsigned)ch) RETI(i);
   RETI(-1);
 }
@@ -18833,6 +19223,7 @@ static const struct rt_method rt_textutils[] = {
   SM("split", "(Ljava/lang/String;Ljava/util/regex/Pattern;)[Ljava/lang/String;", tu_split_pattern),
   SM("lastIndexOf", "(Ljava/lang/CharSequence;C)I", tu_lastIndexOf),
   SM("lastIndexOf", "(Ljava/lang/CharSequence;CI)I", tu_lastIndexOf),
+  SM("lastIndexOf", "(Ljava/lang/CharSequence;CII)I", tu_lastIndexOf),
   SM("getOffsetBefore", "(Ljava/lang/CharSequence;I)I", tu_getOffsetBefore),
   SM("getOffsetAfter", "(Ljava/lang/CharSequence;I)I", tu_getOffsetAfter),
   SM("isEmpty", "(Ljava/lang/CharSequence;)Z", tu_isEmpty),
@@ -19632,7 +20023,7 @@ static bool map_live_iter_op(struct dvm *vm, dvm_ref self, const union dvm_value
   struct rt_map *mp = map_data(vm, map);
   const char *name = builtin_name();
   int64_t index = cursor.u;
-  if (keys.l && strcmp(name, "remove")) {
+  if (keys.l && !dvm_streq(name,"remove")) {
     dvm_ref *items = dvm_array_data(vm, keys.l);
     const uint32_t size = dvm_array_length(vm, keys.l);
     index = -1;
@@ -19643,9 +20034,9 @@ static bool map_live_iter_op(struct dvm *vm, dvm_ref self, const union dvm_value
       ++cursor.u;
     }
     (void)(dvm_set_field)(vm, self, "cursor", "I", cursor);
-    if (!strcmp(name, "hasNext")) RETI(index >= 0);
-  } else if (!strcmp(name, "hasNext")) RETI(cursor.u < fence.u);
-  if (!strcmp(name, "remove") && last.i < 0) {
+    if (dvm_streq(name,"hasNext")) RETI(index >= 0);
+  } else if (dvm_streq(name,"hasNext")) RETI(cursor.u < fence.u);
+  if (dvm_streq(name,"remove") && last.i < 0) {
     dvm__throw(vm, "java/lang/IllegalStateException", "remove without next");
     return false;
   }
@@ -19654,7 +20045,7 @@ static bool map_live_iter_op(struct dvm *vm, dvm_ref self, const union dvm_value
     dvm__throw(vm, "java/util/ConcurrentModificationException", "backing map changed");
     return false;
   }
-  if (!strcmp(name, "next")) {
+  if (dvm_streq(name,"next")) {
     if (index < 0 || (uint64_t)index >= mp->size) {
       dvm__throw(vm, "java/util/NoSuchElementException", NULL);
       return false;
@@ -19697,19 +20088,19 @@ static bool map_live_op(struct dvm *vm, dvm_ref self, const union dvm_value *arg
   dvm_ref map = map_view_backing(vm, self, &kind);
   struct rt_map *mp = map_data(vm, map);
   const char *name = builtin_name();
-  if (!strcmp(name, "size")) RETI(mp ? (int32_t)mp->size : 0);
-  if (!strcmp(name, "isEmpty")) RETI(!mp || !mp->size);
-  if (!strcmp(name, "clear")) return map_clear(vm, map, NULL, 0, out);
-  if (!strcmp(name, "addAll")) {
+  if (dvm_streq(name,"size")) RETI(mp ? (int32_t)mp->size : 0);
+  if (dvm_streq(name,"isEmpty")) RETI(!mp || !mp->size);
+  if (dvm_streq(name,"clear")) return map_clear(vm, map, NULL, 0, out);
+  if (dvm_streq(name,"addAll")) {
     struct dvm_object *array = collection_snapshot(vm, ARG(0).l);
     if (!array) return false;
     if (!array->length) RETI(0);
   }
-  if (!strcmp(name, "add") || !strcmp(name, "addAll")) {
+  if (dvm_streq(name,"add") || dvm_streq(name,"addAll")) {
     dvm__throw(vm, "java/lang/UnsupportedOperationException", "map view insertion");
     return false;
   }
-  if (!strcmp(name, "contains") || !strcmp(name, "remove")) {
+  if (dvm_streq(name,"contains") || dvm_streq(name,"remove")) {
     int64_t i = map_live_find(vm, map, kind, ARG(0).l);
     if (dvm_exception(vm)) return false;
     if (i >= 0 && name[0] == 'r') {
@@ -19717,7 +20108,7 @@ static bool map_live_op(struct dvm *vm, dvm_ref self, const union dvm_value *arg
     }
     RETI(i >= 0);
   }
-  if (!strcmp(name, "toArray")) {
+  if (dvm_streq(name,"toArray")) {
     uint32_t size = mp ? mp->size : 0;
     if (nargs && !ARG(0).l) {
       dvm__throw(vm, "java/lang/NullPointerException", "toArray");
@@ -19740,7 +20131,7 @@ static bool map_live_op(struct dvm *vm, dvm_ref self, const union dvm_value *arg
     if (dvm_array_length(vm, array) > size) items[size] = 0;
     RETL(array);
   }
-  if (!strcmp(name, "containsAll")) {
+  if (dvm_streq(name,"containsAll")) {
     struct dvm_object *array = collection_snapshot(vm, ARG(0).l);
     if (!array) return false;
     for (uint32_t i = 0; i < array->length; ++i) {
@@ -19757,7 +20148,7 @@ static bool map_live_op(struct dvm *vm, dvm_ref self, const union dvm_value *arg
   struct dvm_class *collection = dvm_object_class(vm, ARG(0).l);
   struct dvm_method *contains = collection ? dvm_find_method(vm, collection, "contains", "(Ljava/lang/Object;)Z") : NULL;
   if (!contains) return false;
-  bool changed = false, retain = !strcmp(name, "retainAll");
+  bool changed = false, retain = dvm_streq(name,"retainAll");
   for (uint32_t i = 0;;) {
     mp = map_data(vm, map);
     if (!mp || i >= mp->size) break;
@@ -19811,7 +20202,7 @@ static bool abstract_set_value_op(struct dvm *vm, dvm_ref self,
                                   union dvm_value *out)
 {
   (void)nargs;
-  if (!strcmp(builtin_name(), "hashCode")) {
+  if (builtin_is("hashCode")) {
     struct dvm_object *array = collection_snapshot(vm, self);
     if (!array) return false;
     uint32_t sum = 0;
@@ -19870,11 +20261,11 @@ static bool concurrent_key_set_op(struct dvm *vm, dvm_ref self,
   int kind;
   dvm_ref map = map_view_backing(vm, self, &kind);
   const char *name = builtin_name();
-  if (!strcmp(name, "getMap")) RETL(map);
+  if (dvm_streq(name,"getMap")) RETL(map);
   union dvm_value value = {0};
   (void)(dvm_get_field)(vm, self, "mappedValue", "Ljava/lang/Object;", &value);
-  if (!strcmp(name, "getMappedValue")) RETL(value.l);
-  if (!strcmp(name, "addAll")) {
+  if (dvm_streq(name,"getMappedValue")) RETL(value.l);
+  if (dvm_streq(name,"addAll")) {
     struct dvm_object *array = collection_snapshot(vm, ARG(0).l);
     if (!array) return false;
     bool changed = false;
@@ -19896,7 +20287,7 @@ static bool concurrent_key_set_op(struct dvm *vm, dvm_ref self,
     dvm__throw(vm, "java/lang/NullPointerException", "null key");
     return false;
   }
-  if (strcmp(name, "add")) return map_live_op(vm, self, args, nargs, out);
+  if (!dvm_streq(name,"add")) return map_live_op(vm, self, args, nargs, out);
   union dvm_value pair[2] = {ARG(0), value}, previous = {0};
   if (!map_get(vm, map, pair, 1, &previous)) return false;
   if (previous.l) RETI(0);
@@ -20806,13 +21197,13 @@ static bool arrays_copyOfRange(struct dvm *vm,dvm_ref self,const union dvm_value
 {
   (void)self;
   (void)nargs;
-  return arrays_copy(vm,args,!strcmp(builtin_name(),"copyOfRange"),false,out);
+  return arrays_copy(vm,args,builtin_is("copyOfRange"),false,out);
 }
 static bool arrays_copyOf_typed(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)self;
   (void)nargs;
-  return arrays_copy(vm,args,!strcmp(builtin_name(),"copyOfRange"),true,out);
+  return arrays_copy(vm,args,builtin_is("copyOfRange"),true,out);
 }
 
 static bool arrays_fill_object(struct dvm *vm, dvm_ref self,
@@ -21564,9 +21955,9 @@ static bool empty_collection_bulk(struct dvm *vm,dvm_ref self,const union dvm_va
   }
   union dvm_value size= {0};
   if(!list_virtual(vm,source,"size","()I",NULL,0,&size)) return false;
-  if(!strcmp(builtin_name(),"addAll") && size.i)
+  if(builtin_is("addAll") && size.i)
     return empty_collection_unsupported(vm,self,args,nargs,out);
-  RETI(!strcmp(builtin_name(),"containsAll") && size.i==0);
+  RETI(builtin_is("containsAll") && size.i==0);
 }
 static bool empty_collection_callback(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
@@ -21576,7 +21967,7 @@ static bool empty_collection_callback(struct dvm *vm,dvm_ref self,const union dv
     dvm__throw(vm,"java/lang/NullPointerException","action");
     return false;
   }
-  if(!strcmp(builtin_name(),"removeIf")) RETI(0);
+  if(builtin_is("removeIf")) RETI(0);
   RETV();
 }
 static bool empty_collection_value(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
@@ -21584,7 +21975,7 @@ static bool empty_collection_value(struct dvm *vm,dvm_ref self,const union dvm_v
   (void)nargs;
   const char *desc=dvm_object_class(vm,self)->desc;
   bool list=strstr(desc,"EmptyList;")!=NULL;
-  if(!strcmp(builtin_name(),"hashCode")) RETI(list ? 1 : 0);
+  if(builtin_is("hashCode")) RETI(list ? 1 : 0);
   const char *type=list ? "Ljava/util/List;" : strstr(desc,"EmptySet;") ? "Ljava/util/Set;" : "Ljava/util/Map;";
   struct dvm_class *other=dvm_object_class(vm,args[0].l);
   if(!other || !dvm__class_assignable(vm,other,dvm__class_by_desc(vm,type))) RETI(0);
@@ -22196,7 +22587,7 @@ static bool coll_minmax(struct dvm *vm, dvm_ref self, const union dvm_value *arg
     dvm__throw(vm, "java/lang/NullPointerException", "coll");
     return false;
   }
-  const bool want_max = !strcmp(builtin_name(), "max");
+  const bool want_max = builtin_is("max");
   dvm_ref comparator = nargs > 1 ? ARG(1).l : 0;
   union dvm_value it = { 0 };
   if (!am_vcall(vm, ARG(0).l, "iterator", "()Ljava/util/Iterator;", NULL, 0, &it)) return false;
@@ -22270,14 +22661,14 @@ static bool map_enumeration(struct dvm *vm,dvm_ref self,const union dvm_value *a
 {
   (void)args;
   (void)nargs;
-  RETL(legacy_enumeration_new(vm,self,!strcmp(builtin_name(),"elements")));
+  RETL(legacy_enumeration_new(vm,self,builtin_is("elements")));
 }
 static bool legacy_enumeration_step(struct dvm *vm,dvm_ref self,const union dvm_value *args,
                                     int nargs,union dvm_value *out)
 {
   (void)args;
   (void)nargs;
-  bool next=!strcmp(builtin_name(),"nextElement");
+  bool next=builtin_is("nextElement");
   union dvm_value target= {0},kind= {0},index= {0};
   (dvm_get_field)(vm,self,"target","Ljava/lang/Object;",&target);
   (dvm_get_field)(vm,self,"kind","I",&kind);
@@ -22330,6 +22721,14 @@ static const struct rt_method rt_collections[] = {
   SM("synchronizedMap", "(Ljava/util/Map;)Ljava/util/Map;", coll_identity),
   SM("synchronizedCollection",
   "(Ljava/util/Collection;)Ljava/util/Collection;", coll_identity),
+  SM("unmodifiableSortedMap", "(Ljava/util/SortedMap;)Ljava/util/SortedMap;", coll_identity),
+  SM("unmodifiableNavigableMap", "(Ljava/util/NavigableMap;)Ljava/util/NavigableMap;", coll_identity),
+  SM("unmodifiableSortedSet", "(Ljava/util/SortedSet;)Ljava/util/SortedSet;", coll_identity),
+  SM("unmodifiableNavigableSet", "(Ljava/util/NavigableSet;)Ljava/util/NavigableSet;", coll_identity),
+  SM("synchronizedSortedMap", "(Ljava/util/SortedMap;)Ljava/util/SortedMap;", coll_identity),
+  SM("synchronizedNavigableMap", "(Ljava/util/NavigableMap;)Ljava/util/NavigableMap;", coll_identity),
+  SM("synchronizedSortedSet", "(Ljava/util/SortedSet;)Ljava/util/SortedSet;", coll_identity),
+  SM("synchronizedNavigableSet", "(Ljava/util/NavigableSet;)Ljava/util/NavigableSet;", coll_identity),
   SM("reverse", "(Ljava/util/List;)V", coll_reverse),
   SM("sort", "(Ljava/util/List;)V", coll_sort),
   SM("sort", "(Ljava/util/List;Ljava/util/Comparator;)V", coll_sort),
@@ -23404,6 +23803,26 @@ static bool ks_containsAlias(struct dvm *vm, dvm_ref self,
   RETI(1);
 }
 
+/* KeyStore.aliases(): the names this store holds, as an Enumeration. */
+static bool ks_aliases(struct dvm *vm, dvm_ref self,
+                       const union dvm_value *args, int nargs,
+                       union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  if(!ks_require_loaded(vm,self)) return false;
+  dvm_ref m = ks_entries(vm, self);
+  if (!m) RETL(0);
+  union dvm_value keys = { 0 };
+  if (!am_vcall(vm, m, "keySet", "()Ljava/util/Set;", NULL, 0, &keys)) return false;
+  union dvm_value iterator = { 0 };
+  if (!am_vcall(vm, keys.l, "iterator", "()Ljava/util/Iterator;", NULL, 0, &iterator)) return false;
+  dvm_pin(vm, iterator.l);
+  dvm_ref enumeration = legacy_enumeration_new(vm, iterator.l, -1);
+  dvm_unpin(vm, iterator.l);
+  RETL(enumeration);
+}
+
 static bool ks_set_alias(struct dvm *vm, dvm_ref self, dvm_ref alias,
                          dvm_ref value)
 {
@@ -23506,13 +23925,13 @@ static bool kse_get(struct dvm *vm, dvm_ref self, const union dvm_value *args, i
   (void)nargs;
   const char *m = builtin_name();
   union dvm_value v = { 0 };
-  if (!strcmp(m, "getSecretKey")) (void)(dvm_get_field)(vm, self, "key", "Ljavax/crypto/SecretKey;", &v);
-  else if (!strcmp(m, "getPrivateKey")) (void)(dvm_get_field)(vm, self, "privateKey", "Ljava/security/PrivateKey;", &v);
-  else if (!strcmp(m, "getTrustedCertificate")) (void)(dvm_get_field)(vm, self, "cert", "Ljava/security/cert/Certificate;", &v);
+  if (dvm_streq(m,"getSecretKey")) (void)(dvm_get_field)(vm, self, "key", "Ljavax/crypto/SecretKey;", &v);
+  else if (dvm_streq(m,"getPrivateKey")) (void)(dvm_get_field)(vm, self, "privateKey", "Ljava/security/PrivateKey;", &v);
+  else if (dvm_streq(m,"getTrustedCertificate")) (void)(dvm_get_field)(vm, self, "cert", "Ljava/security/cert/Certificate;", &v);
   else {
     union dvm_value chain = { 0 };
     (void)(dvm_get_field)(vm, self, "chain", "[Ljava/security/cert/Certificate;", &chain);
-    if (!strcmp(m, "getCertificateChain")) v = chain;
+    if (dvm_streq(m,"getCertificateChain")) v = chain;
     else if (chain.l && dvm_array_length(vm, chain.l)) v.l = ((dvm_ref *)dvm_array_data(vm, chain.l))[0];   /* getCertificate */
   }
   RETL(v.l);
@@ -23605,7 +24024,7 @@ static bool ks_isEntry(struct dvm *vm, dvm_ref self, const union dvm_value *args
   if (!ks_require_loaded(vm, self)) return false;
   union dvm_value entry = { 0 };
   if (nargs < 1 || !ks_containsAlias(vm, self, args, 1, &entry)) return false;
-  if (!strcmp(builtin_name(), "isKeyEntry")) {
+  if (builtin_is("isKeyEntry")) {
     union dvm_value key = { 0 };
     if (!entry.i || !ks_getKey(vm, self, args, 1, &key)) RETI(0);
     RETI(key.l != 0);
@@ -23634,6 +24053,7 @@ static const struct rt_method rt_keystore[] = {
   M("load", "(Ljava/io/InputStream;[C)V", ks_load),
   M("load", "(Ljava/security/KeyStore$LoadStoreParameter;)V", ks_load),
   M("containsAlias", "(Ljava/lang/String;)Z", ks_containsAlias),
+  M("aliases", "()Ljava/util/Enumeration;", ks_aliases),
   M("setKeyEntry",
   "(Ljava/lang/String;Ljava/security/Key;[C[Ljava/security/cert/Certificate;)V",
   ks_setKeyEntry),
@@ -23955,7 +24375,7 @@ static bool trust_check(struct dvm *vm,dvm_ref self,const union dvm_value *args,
     if(error.l) (dvm_set_field)(vm,dvm_exception(vm),"cause","Ljava/lang/Throwable;",error);
     return false;
   }
-  bool client=!strcmp(builtin_name(),"checkClientTrusted"),good=false;
+  bool client=builtin_is("checkClientTrusted"),good=false;
   STACK_OF(X509) *peer=sk_X509_new_null(),*untrusted=sk_X509_new_null(),*verified=NULL;
   X509_STORE_CTX *context=X509_STORE_CTX_new();
   if(!peer || !untrusted || !context) {
@@ -24234,7 +24654,7 @@ static bool deque_end(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   }
   const uint32_t i = last ? l->size - 1 : 0;
   const dvm_ref item = l->items[i];
-  if (!strncmp(n, "remove", 6) || !strncmp(n, "poll", 4) || !strcmp(n,"pop")) {
+  if (!strncmp(n, "remove", 6) || !strncmp(n, "poll", 4) || dvm_streq(n,"pop")) {
     memmove(&l->items[i], &l->items[i + 1],
             (l->size - i - 1) * sizeof l->items[0]);
     --l->size;
@@ -24258,8 +24678,8 @@ static bool file_space(struct dvm *vm, dvm_ref self,
   struct luna_os_fs_info st;
   if (!hp || luna_os_statfs(hp, &st) != 0) RETJ(0);
   const char *n = builtin_name();
-  const uint64_t blocks = !strcmp(n, "getTotalSpace") ? st.f_blocks
-                          : !strcmp(n, "getFreeSpace") ? st.f_bfree : st.f_bavail;
+  const uint64_t blocks = dvm_streq(n,"getTotalSpace") ? st.f_blocks
+                          : dvm_streq(n,"getFreeSpace") ? st.f_bfree : st.f_bavail;
   RETJ((int64_t)(blocks * st.f_frsize));
 }
 
@@ -24380,7 +24800,7 @@ static bool ltq_waiting_consumers(struct dvm *vm, dvm_ref self,
 {
   (void)args; (void)nargs;
   int32_t n = rt_get_int(vm, self, "waiters");
-  if (!strcmp(builtin_name(), "hasWaitingConsumer")) RETI(n > 0);
+  if (builtin_is("hasWaitingConsumer")) RETI(n > 0);
   RETI(n);
 }
 static const struct rt_field rt_ltq_fields[] = { { "waiters", "I" }, F_END };
@@ -25435,9 +25855,9 @@ static bool env_query(struct dvm *vm, dvm_ref self,
     return false;
   }
   const char *name = builtin_name();
-  if (!strcmp(name, "containsKey")) return map_containsKey(vm, self, args, nargs, out);
-  if (!strcmp(name, "containsValue")) return map_containsValue(vm, self, args, nargs, out);
-  if (!strcmp(name, "getOrDefault")) return map_getOrDefault(vm, self, args, nargs, out);
+  if (dvm_streq(name,"containsKey")) return map_containsKey(vm, self, args, nargs, out);
+  if (dvm_streq(name,"containsValue")) return map_containsValue(vm, self, args, nargs, out);
+  if (dvm_streq(name,"getOrDefault")) return map_getOrDefault(vm, self, args, nargs, out);
   return map_get(vm, self, args, nargs, out);
 }
 
@@ -25448,9 +25868,9 @@ static bool env_views(struct dvm *vm, dvm_ref self,
   (void)args;
   (void)nargs;
   const char *name = builtin_name();
-  if (!strcmp(name, "keySet"))
+  if (dvm_streq(name,"keySet"))
     RETL(map_view(vm, self, "Ljava/lang/System$EnvironmentSet;", false));
-  if (!strcmp(name, "values"))
+  if (dvm_streq(name,"values"))
     RETL(map_view(vm, self, "Ljava/lang/System$EnvironmentCollection;", true));
   dvm_ref set = coll_new_list(vm, "Ljava/lang/System$EnvironmentSet;");
   struct dvm_class *entry_class = dvm__class_by_desc(vm, "Ljava/lang/System$EnvironmentEntry;");
@@ -25854,8 +26274,27 @@ static bool entry_init(struct dvm *vm, dvm_ref self,
   RETV();
 }
 
+/* AbstractMap.SimpleEntry / SimpleImmutableEntry(Map.Entry): a copy of the
+ * entry's key and value at construction time. */
+static bool entry_init_copy(struct dvm *vm, dvm_ref self,
+                            const union dvm_value *args, int nargs,
+                            union dvm_value *out)
+{
+  (void)nargs;
+  if (!ARG(0).l) {
+    dvm__throw(vm, "java/lang/NullPointerException", "entry");
+    return false;
+  }
+  union dvm_value kv[2] = { { 0 }, { 0 } };
+  if (!am_vcall(vm, ARG(0).l, "getKey", "()Ljava/lang/Object;", NULL, 0, &kv[0]) ||
+      !am_vcall(vm, ARG(0).l, "getValue", "()Ljava/lang/Object;", NULL, 0, &kv[1]))
+    return false;
+  return entry_init(vm, self, kv, 2, out);
+}
+
 static const struct rt_method rt_map_entry[] = {
   M("<init>", "(Ljava/lang/Object;Ljava/lang/Object;)V", entry_init),
+  M("<init>", "(Ljava/util/Map$Entry;)V", entry_init_copy),
   M("getKey", "()Ljava/lang/Object;", entry_getKey),
   M("getValue", "()Ljava/lang/Object;", entry_getValue),
   M("setValue", "(Ljava/lang/Object;)Ljava/lang/Object;", entry_setValue),
@@ -26366,7 +26805,7 @@ static bool process_stream(struct dvm *vm, dvm_ref self, const union dvm_value *
   (void)args;
   (void)nargs;
   union dvm_value v = { 0 };
-  (void)(dvm_get_field)(vm, self, !strcmp(builtin_name(), "getErrorStream") ? "stderr" : "stdout",
+  (void)(dvm_get_field)(vm, self, builtin_is("getErrorStream") ? "stderr" : "stdout",
                       "Ljava/io/InputStream;", &v);
   RETL(v.l);
 }
@@ -26375,9 +26814,9 @@ static bool process_child_status(struct dvm *vm, dvm_ref self, const union dvm_v
                                  int nargs, union dvm_value *out)
 {
   (void)args; (void)nargs;
-  const bool wait = !strcmp(builtin_name(),"waitFor");
-  const bool destroy = !strcmp(builtin_name(),"destroy");
-  const bool alive = !strcmp(builtin_name(),"isAlive");
+  const bool wait = builtin_is("waitFor");
+  const bool destroy = builtin_is("destroy");
+  const bool alive = builtin_is("isAlive");
   for (;;) {
     union dvm_value tid = {0}, status = {0}, busy = {0};
     (void)dvm_get_field(vm,self,"childTid","I",&tid);
@@ -27286,7 +27725,7 @@ static bool asset_fd_length(struct dvm *vm, dvm_ref self,
   (dvm_get_field)(vm,self,"pfd","Landroid/os/ParcelFileDescriptor;",&pfd);
   if (pfd.l) {
     (dvm_get_field)(vm,self,"declaredLength","J",&length);
-    if (length.j<0 && strcmp(builtin_name(),"getDeclaredLength")) {
+    if (length.j<0 && !builtin_is("getDeclaredLength")) {
       union dvm_value fd={.i=-1};
       (dvm_get_field)(vm,pfd.l,"fd","I",&fd);
       struct stat info;
@@ -27328,7 +27767,7 @@ static bool asset_fd_descriptor(struct dvm *vm,dvm_ref self,const union dvm_valu
 {
   union dvm_value pfd={0};
   (dvm_get_field)(vm,self,"pfd","Landroid/os/ParcelFileDescriptor;",&pfd);
-  if (!strcmp(builtin_name(),"getParcelFileDescriptor")) RETL(pfd.l);
+  if (builtin_is("getParcelFileDescriptor")) RETL(pfd.l);
   if (!pfd.l) {dvm__throw(vm,"java/io/IOException","asset descriptor has no backing file");return false;}
   return parcel_fd_get_file(vm,pfd.l,args,nargs,out);
 }
@@ -31761,13 +32200,13 @@ static bool juri_authority_get(struct dvm *vm,dvm_ref self,const union dvm_value
   struct juri_value v;
   if(!juri_value_load(vm,self,&v))return false;
   const char *name=builtin_name();
-  if(!strcmp(name,"getPort")) {
+  if(dvm_streq(name,"getPort")) {
     int32_t port=v.port;
     uri_str_free(&v.text);
     RETI(port);
   }
-  struct juri_value_part part=!strcmp(name,"getHost") ? v.host : strstr(name,"UserInfo") ? v.user : v.authority;
-  bool decoded=!strcmp(name,"getUserInfo") || !strcmp(name,"getAuthority");
+  struct juri_value_part part=dvm_streq(name,"getHost") ? v.host : strstr(name,"UserInfo") ? v.user : v.authority;
+  bool decoded=dvm_streq(name,"getUserInfo") || dvm_streq(name,"getAuthority");
   out->l=part.s ? decoded ? uri_new_decoded(vm,part.s,part.length) : dvm_new_string_n(vm,part.s,part.length) : 0;
   uri_str_free(&v.text);
   return !dvm_exception(vm);
@@ -32257,6 +32696,18 @@ static bool conn_init(struct dvm *vm, dvm_ref self,
   o->data = rc;
   o->data_destroy = conn_destroy;
   (void)(dvm_set_field)(vm, self, "url", "Ljava/net/URL;", ARG(0));
+  /* Initial values of the protected fields (URLConnection, HttpURLConnection). */
+  const union dvm_value yes = { .i = 1 }, none = { .i = -1 };
+  const union dvm_value method = { .l = dvm_new_string(vm, "GET") };
+  const union dvm_value none_long = { .j = -1 };
+  (void)(dvm_set_field)(vm, self, "doInput", "Z", yes);
+  (void)(dvm_set_field)(vm, self, "useCaches", "Z", yes);
+  (void)(dvm_set_field)(vm, self, "method", "Ljava/lang/String;", method);
+  (void)(dvm_set_field)(vm, self, "chunkLength", "I", none);
+  (void)(dvm_set_field)(vm, self, "fixedContentLength", "I", none);
+  (void)(dvm_set_field)(vm, self, "fixedContentLengthLong", "J", none_long);
+  (void)(dvm_set_field)(vm, self, "responseCode", "I", none);
+  (void)(dvm_set_field)(vm, self, "instanceFollowRedirects", "Z", yes);
   return https_initialize(vm,self);
 }
 
@@ -32521,6 +32972,9 @@ static bool conn_setRequestMethod(struct dvm *vm, dvm_ref self,
     free(c->method);
     c->method = strdup(m);
   }
+  /* HttpURLConnection.method is a protected field: a subclass sends whatever
+   * it holds, so the setter must store it there too. */
+  (void)(dvm_set_field)(vm, self, "method", "Ljava/lang/String;", ARG(0));
   RETV();
 }
 
@@ -32631,6 +33085,7 @@ static bool conn_setFollowRedirects(struct dvm *vm, dvm_ref self,
   (void)out;
   struct rt_conn *c = conn_of(vm, self);
   if (c) c->follow = ARG(0).i != 0;
+  (void)(dvm_set_field)(vm, self, "instanceFollowRedirects", "Z", ARG(0));
   RETV();
 }
 
@@ -32647,6 +33102,7 @@ static bool conn_setDoInput(struct dvm *vm, dvm_ref self,
   (void)nargs;
   struct rt_conn *c = conn_of(vm, self);
   if (c) c->do_input = ARG(0).i != 0;
+  (void)(dvm_set_field)(vm, self, "doInput", "Z", ARG(0));
   RETV();
 }
 
@@ -32657,6 +33113,7 @@ static bool conn_setDoOutput(struct dvm *vm, dvm_ref self,
   (void)nargs;
   struct rt_conn *c = conn_of(vm, self);
   if (c) c->do_output = ARG(0).i != 0;
+  (void)(dvm_set_field)(vm, self, "doOutput", "Z", ARG(0));
   RETV();
 }
 
@@ -32667,6 +33124,7 @@ static bool conn_setUseCaches(struct dvm *vm, dvm_ref self,
   (void)nargs;
   struct rt_conn *c = conn_of(vm, self);
   if (c) c->use_caches = ARG(0).i != 0;
+  (void)(dvm_set_field)(vm, self, "useCaches", "Z", ARG(0));
   RETV();
 }
 
@@ -32722,6 +33180,7 @@ static bool conn_setStreamingMode(struct dvm *vm, dvm_ref self,
     return false;
   }
   c->chunk_len = ARG(0).i;
+  (void)(dvm_set_field)(vm, self, "chunkLength", "I", ARG(0));
   RETV();
 }
 
@@ -32737,6 +33196,9 @@ static bool conn_setFixedLengthMode(struct dvm *vm, dvm_ref self,
     return false;
   }
   c->fixed_len = ARG(0).i;
+  (void)(dvm_set_field)(vm, self, "fixedContentLength", "I", ARG(0));
+  const union dvm_value wide = { .j = ARG(0).i };
+  (void)(dvm_set_field)(vm, self, "fixedContentLengthLong", "J", wide);
   RETV();
 }
 
@@ -33315,7 +33777,7 @@ static bool conn_getHeaderNumber(struct dvm *vm,dvm_ref self,const union dvm_val
   (void)nargs;
   union dvm_value header= {0};
   if(!am_vcall(vm,self,"getHeaderField","(Ljava/lang/String;)Ljava/lang/String;",args,1,&header))return false;
-  bool wide=!strcmp(builtin_name(),"getHeaderFieldLong");
+  bool wide=builtin_is("getHeaderFieldLong");
   int64_t value=0;
   if(integral_parse(vm,header.l,10,wide,&value)) {
     if(wide)RETJ(value);
@@ -33366,7 +33828,7 @@ static bool conn_date_property(struct dvm *vm,dvm_ref self,const union dvm_value
   (void)args;
   (void)nargs;
   const char *method=builtin_name();
-  const char *field=!strcmp(method,"getDate") ? "date" : !strcmp(method,"getExpiration") ? "expires" : "last-modified";
+  const char *field=dvm_streq(method,"getDate") ? "date" : dvm_streq(method,"getExpiration") ? "expires" : "last-modified";
   union dvm_value query[2]= {{.l=dvm_new_string(vm,field)},{.j=0}};
   return am_vcall(vm,self,"getHeaderFieldDate","(Ljava/lang/String;J)J",query,2,out);
 }
@@ -33574,8 +34036,19 @@ static const struct rt_field rt_url_fields[] = {
   {"ref","Ljava/lang/String;"},{"userInfo","Ljava/lang/String;"},F_END
 };
 
+/* The protected fields java.net.URLConnection and HttpURLConnection declare.
+ * A subclass (Cronet's HttpURLConnection, OkHttp's) reads them directly, so
+ * they must carry the platform's initial values, not only the native state. */
 static const struct rt_field rt_conn_fields[] = {
-  { "url", "Ljava/net/URL;" }, F_END
+  { "url", "Ljava/net/URL;" }, { "connected", "Z" }, { "doInput", "Z" },
+  { "doOutput", "Z" }, { "allowUserInteraction", "Z" }, { "useCaches", "Z" },
+  { "ifModifiedSince", "J" }, F_END
+};
+static const struct rt_field rt_http_conn_fields[] = {
+  { "method", "Ljava/lang/String;" }, { "chunkLength", "I" },
+  { "fixedContentLength", "I" }, { "fixedContentLengthLong", "J" },
+  { "responseCode", "I" }, { "responseMessage", "Ljava/lang/String;" },
+  { "instanceFollowRedirects", "Z" }, F_END
 };
 
 static bool url_open_stream(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
@@ -33693,8 +34166,9 @@ static bool h_sendMessage(struct dvm *vm, dvm_ref self,
   const bool absolute = method && (strcmp(method->name, "sendMessageAtTime") == 0 ||
                                    strcmp(method->name, "sendEmptyMessageAtTime") == 0);
   if (!absolute && delay < 0) delay = 0;
-  union dvm_value when = { .j = absolute ? delay : now + delay };
-  if (absolute) delay = when.j > now ? when.j - now : 0;
+  bool front = method && !strcmp(method->name, "sendMessageAtFrontOfQueue");
+  union dvm_value when = { .j = front ? 0 : absolute ? delay :
+                           delay > INT64_MAX - now ? INT64_MAX : now + delay };
   (void)(dvm_set_field)(vm, msg, "when", "J", when);
   union dvm_value obj = { 0 };
   (void)(dvm_get_field)(vm, msg, "obj", "Ljava/lang/Object;", &obj);
@@ -33705,7 +34179,7 @@ static bool h_sendMessage(struct dvm *vm, dvm_ref self,
   union dvm_value lv = { 0 };
   (void)(dvm_get_field)(vm, self, "looper", "Landroid/os/Looper;", &lv);
   dvm_ref looper = lv.l == looper_main(vm) ? 0 : lv.l;
-  if (!queue_runnable_for(vm, msg, false, delay, looper, self, obj.l))
+  if (!queue_runnable_when(vm, msg, false, when.j > 0 ? (uint64_t)when.j : 0, looper, self, obj.l))
     RETI(0);
   flags.i |= 1;
   (void)(dvm_set_field)(vm, msg, "flags", "I", flags);
@@ -33871,7 +34345,7 @@ static const struct rt_method rt_handler[] = {
   M("<init>", "(Landroid/os/Looper;Landroid/os/Handler$Callback;)V", h_init),
   M("getLooper", "()Landroid/os/Looper;", h_getLooper),
   M("post", "(Ljava/lang/Runnable;)Z", h_post),
-  M("postAtFrontOfQueue", "(Ljava/lang/Runnable;)Z", h_post),
+  M("postAtFrontOfQueue", "(Ljava/lang/Runnable;)Z", h_postFront),
   M("postDelayed", "(Ljava/lang/Runnable;J)Z", h_post),
   M("postDelayed", "(Ljava/lang/Runnable;Ljava/lang/Object;J)Z",
   h_postDelayedToken),
@@ -34999,8 +35473,18 @@ static void json_write(struct dvm *vm, dvm_ref v, struct rt_bytes *b)
     bytes_append(b, num, strlen(num));
     return;
   }
-  if (!strcmp(n, "java/lang/Double") || !strcmp(n, "java/lang/Float")) {
+  if (!strcmp(n, "java/lang/Double")) {
     snprintf(num, sizeof num, "%.17g", box_get(vm, v).d);
+    bytes_append(b, num, strlen(num));
+    return;
+  }
+  if (!strcmp(n, "java/lang/Float")) {
+    const double value = box_get(vm, v).f;
+    const int64_t integer = java_d2l(value);
+    if (value == (double)integer)
+      snprintf(num, sizeof num, "%lld", (long long)integer);
+    else
+      box_fp_str(num, sizeof num, value, true);
     bytes_append(b, num, strlen(num));
     return;
   }
@@ -35090,8 +35574,10 @@ static bool json_num(struct dvm *vm, dvm_ref v, double *d)
   }
   struct dvm_class *c = dvm_object_class(vm, v);
   const char *n = c ? c->name : "";
-  if (!strcmp(n, "java/lang/Double") || !strcmp(n, "java/lang/Float"))
+  if (!strcmp(n, "java/lang/Double"))
     *d = box_get(vm, v).d;
+  else if (!strcmp(n, "java/lang/Float"))
+    *d = box_get(vm, v).f;
   else if (!strcmp(n, "java/lang/Long"))
     *d = (double)box_get(vm, v).j;
   else if (!strcmp(n, "java/lang/Integer") || !strcmp(n, "java/lang/Short") ||
@@ -35389,7 +35875,7 @@ static bool jo_accumulate(struct dvm *vm,dvm_ref self,const union dvm_value *arg
   }
   bool found=false;
   dvm_ref current=json_raw(vm,self,key,&found);
-  bool append=!strcmp(builtin_name(),"append");
+  bool append=builtin_is("append");
   if(!current && !append) {
     if(!jo_put_ref(vm,self,key,value))return false;
     RETL(self);
@@ -37625,7 +38111,7 @@ static bool cs_forName(struct dvm *vm, dvm_ref self,
 {
   (void)self;
   (void)nargs;
-  const bool query = !strcmp(builtin_name(), "isSupported");
+  const bool query = builtin_is("isSupported");
   const char *name = ARG(0).l ? dvm_string_utf8(vm, ARG(0).l) : NULL;
   if (!name) {
     dvm__throw(vm, "java/lang/IllegalArgumentException", "Null charset name");
@@ -38877,7 +39363,7 @@ static bool bb_duplicate(struct dvm *vm, dvm_ref self, const union dvm_value *ar
   int32_t pos = 0, limit = 0;
   (void)stream_field(vm, self, "pos", &pos);
   (void)stream_field(vm, self, "count", &limit);
-  RETL(bb_view(vm, self, 0, 0, pos, limit, false, !strcmp(builtin_name(), "asReadOnlyBuffer")));
+  RETL(bb_view(vm, self, 0, 0, pos, limit, false, builtin_is("asReadOnlyBuffer")));
 }
 
 static bool bb_compact(struct dvm *vm, dvm_ref self, const union dvm_value *args,
@@ -38988,7 +39474,7 @@ static bool bb_mark_reset(struct dvm *vm, dvm_ref self, const union dvm_value *a
   (void)nargs;
   int32_t pos = 0, mark = -1;
   (void)stream_field(vm, self, "pos", &pos);
-  if (!strcmp(builtin_name(), "mark")) {
+  if (builtin_is("mark")) {
     stream_set_field(vm, self, "mark", pos);
     RETL(self);
   }
@@ -39937,6 +40423,8 @@ static const struct rt_method rt_shortbuffer[]= {
   M("isDirect","()Z",bb_isDirect),M("isReadOnly","()Z",bb_isReadOnly),M("hasArray","()Z",sb_hasArray),M("array","()[S",sb_array),M("arrayOffset","()I",sb_arrayOffset),M("order","()Ljava/nio/ByteOrder;",sb_order),M_END
 };
 
+#include "dvm_nio_typed.h"
+
 /* CharBuffer stores UTF-16 units. Position/limit/capacity count chars, and
  * slices/duplicates share the array while retaining independent state. */
 static dvm_ref cb_array_ref(struct dvm *vm,dvm_ref self)
@@ -40176,7 +40664,7 @@ static bool cb_view(struct dvm *vm,dvm_ref self,const union dvm_value *args,int 
 {
   (void)args;
   (void)nargs;
-  bool slice=!strcmp(builtin_name(),"slice"),ro=!strcmp(builtin_name(),"asReadOnlyBuffer") || bb_read_only(vm,self);
+  bool slice=builtin_is("slice"),ro=builtin_is("asReadOnlyBuffer") || bb_read_only(vm,self);
   int32_t pos=sb_field(vm,self,"pos"),lim=sb_field(vm,self,"count");
   dvm_ref o;
   if(cb_buf_ref(vm,self)) {                       /* byte-backed view */
@@ -40298,7 +40786,7 @@ static bool cb_compact(struct dvm *vm,dvm_ref self,const union dvm_value *args,i
 static bool cb_compare(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)nargs;
-  bool equals=!strcmp(builtin_name(),"equals");
+  bool equals=builtin_is("equals");
   struct dvm_class *other=dvm_object_class(vm,ARG(0).l),*base=dvm_find_class(vm,"java/nio/CharBuffer");
   if(!other || !dvm__class_assignable(vm,other,base)) {
     if(equals)RETI(0);
@@ -40448,7 +40936,7 @@ static bool cr_factory(struct dvm *vm,dvm_ref self,const union dvm_value *args,i
 {
   (void)self; (void)nargs;
   if(ARG(0).i<=0) { dvm__throw(vm,"java/lang/IllegalArgumentException","Non-positive length"); return false; }
-  int type=!strcmp(builtin_name(),"malformedForLength") ? CR_MALFORMED : CR_UNMAPPABLE;
+  int type=builtin_is("malformedForLength") ? CR_MALFORMED : CR_UNMAPPABLE;
   struct dvm_class *cls=dvm__class_by_desc(vm,"Ljava/nio/charset/CoderResult;");
   const char *field=type==CR_MALFORMED ? "malformedCache" : "unmappableCache";
   union dvm_value cache={0},weak={0},result={0},ignored={0};
@@ -40478,16 +40966,16 @@ static bool cr_query(struct dvm *vm,dvm_ref self,const union dvm_value *args,int
   (void)(dvm_get_field)(vm,self,"type","I",&type);
   (void)(dvm_get_field)(vm,self,"length","I",&length);
   const char *name=builtin_name();
-  if(!strcmp(name,"isUnderflow")) RETI(type.i==CR_UNDERFLOW);
-  if(!strcmp(name,"isOverflow")) RETI(type.i==CR_OVERFLOW);
-  if(!strcmp(name,"isError")) RETI(type.i>=CR_MALFORMED);
-  if(!strcmp(name,"isMalformed")) RETI(type.i==CR_MALFORMED);
-  if(!strcmp(name,"isUnmappable")) RETI(type.i==CR_UNMAPPABLE);
-  if(!strcmp(name,"length")) {
+  if(dvm_streq(name,"isUnderflow")) RETI(type.i==CR_UNDERFLOW);
+  if(dvm_streq(name,"isOverflow")) RETI(type.i==CR_OVERFLOW);
+  if(dvm_streq(name,"isError")) RETI(type.i>=CR_MALFORMED);
+  if(dvm_streq(name,"isMalformed")) RETI(type.i==CR_MALFORMED);
+  if(dvm_streq(name,"isUnmappable")) RETI(type.i==CR_UNMAPPABLE);
+  if(dvm_streq(name,"length")) {
     if(type.i<CR_MALFORMED) { dvm__throw(vm,"java/lang/UnsupportedOperationException",NULL); return false; }
     RETI(length.i);
   }
-  if(!strcmp(name,"toString")) {
+  if(dvm_streq(name,"toString")) {
     static const char *const names[]={"UNDERFLOW","OVERFLOW","MALFORMED","UNMAPPABLE"};
     if(type.i<CR_UNDERFLOW || type.i>CR_UNMAPPABLE) return sb_fail(vm,"java/lang/ArrayIndexOutOfBoundsException");
     char text[48];
@@ -40529,7 +41017,7 @@ static bool coding_exception_value(struct dvm *vm,dvm_ref self,const union dvm_v
   (void)args; (void)nargs;
   union dvm_value length={0};
   (void)(dvm_get_field)(vm,self,"inputLength","I",&length);
-  if(!strcmp(builtin_name(),"getInputLength")) RETI(length.i);
+  if(builtin_is("getInputLength")) RETI(length.i);
   char text[48];
   snprintf(text,sizeof text,"Input length = %d",length.i);
   RETL(dvm_new_string(vm,text));
@@ -40564,6 +41052,24 @@ static bool ce_charset(struct dvm *vm,dvm_ref self,const union dvm_value *args,i
   union dvm_value cs= {0};
   (void)(dvm_get_field)(vm,self,"charset","Ljava/nio/charset/Charset;",&cs);
   RETL(cs.l);
+}
+/* averageBytesPerChar / maxBytesPerChar: the factors the JDK encoders of
+ * each charset report, which callers use to size a ByteBuffer before
+ * encoding (kotlin's file writers do). */
+static bool ce_bytes_per_char(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  const bool maximum=strstr(builtin_name(),"max")!=NULL;
+  union dvm_value cs= {0},name= {0};
+  (void)(dvm_get_field)(vm,self,"charset","Ljava/nio/charset/Charset;",&cs);
+  (void)(dvm_get_field)(vm,cs.l,"name","Ljava/lang/String;",&name);
+  const char *n=name.l ? dvm_string_utf8(vm,name.l) : "";
+  float avg=1.0f,max=1.0f;
+  if(!strcasecmp(n,"UTF-8")) { avg=1.1f; max=3.0f; }
+  else if(!strncasecmp(n,"UTF-16",6)) { avg=2.0f; max=4.0f; }
+  else if(!strncasecmp(n,"UTF-32",6)) { avg=4.0f; max=4.0f; }
+  RETF(maximum ? max : avg);
 }
 static bool ce_policy(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
@@ -40798,6 +41304,8 @@ static const struct rt_field rt_charset_encoder_fields[]= {
 };
 static const struct rt_method rt_charset_encoder[]= {
   M("charset","()Ljava/nio/charset/Charset;",ce_charset),
+  M("averageBytesPerChar","()F",ce_bytes_per_char),
+  M("maxBytesPerChar","()F",ce_bytes_per_char),
   M("onMalformedInput","(Ljava/nio/charset/CodingErrorAction;)Ljava/nio/charset/CharsetEncoder;",ce_policy),
   M("onUnmappableCharacter","(Ljava/nio/charset/CodingErrorAction;)Ljava/nio/charset/CharsetEncoder;",ce_policy),
   M("malformedInputAction","()Ljava/nio/charset/CodingErrorAction;",ce_policy),
@@ -40909,6 +41417,9 @@ static const struct rt_method rt_bytebuffer[] = {
   M("put", "(Ljava/nio/ByteBuffer;)Ljava/nio/ByteBuffer;", bb_put_buffer),
   M("asFloatBuffer", "()Ljava/nio/FloatBuffer;", bb_asFloatBuffer),
   M("asShortBuffer", "()Ljava/nio/ShortBuffer;", bb_asShortBuffer),
+  M("asIntBuffer", "()Ljava/nio/IntBuffer;", bb_asIntBuffer),
+  M("asLongBuffer", "()Ljava/nio/LongBuffer;", bb_asLongBuffer),
+  M("asDoubleBuffer", "()Ljava/nio/DoubleBuffer;", bb_asDoubleBuffer),
   M("asCharBuffer", "()Ljava/nio/CharBuffer;", bb_asCharBuffer),
   M_END,
 };
@@ -43337,8 +43848,9 @@ static const struct rt_method rt_crypto_info[]= {
  * the GIL; dispatch grants the lease on the requested callback Looper. */
 enum { MC_EVENT_INPUT=1,MC_EVENT_OUTPUT,MC_EVENT_FORMAT,MC_EVENT_ERROR,MC_EVENT_RENDERED };
 
-static bool codec_post_event(struct dvm *vm,struct rt_codec *codec,int what,int index,dvm_ref payload)
+static bool codec_post_event(struct dvm *vm,struct rt_codec *codec,int what,int index,dvm_ref payload, dvm_ref *posted_event)
 {
+  if (posted_event) *posted_event = 0;
   union dvm_value looper= {0};
   (void)(dvm_get_field)(vm,codec->self,what==MC_EVENT_RENDERED ? "frameLooper" : "callbackLooper","Landroid/os/Looper;",&looper);
   union dvm_value quit= {0};
@@ -43361,7 +43873,9 @@ static bool codec_post_event(struct dvm *vm,struct rt_codec *codec,int what,int 
   (void)(dvm_set_field)(vm,event,"posted","J",(union dvm_value) {
     .j=(int64_t)dvm__now_ms()
   });
-  return queue_runnable_for(vm,event,false,0,looper.l==looper_main(vm) ? 0 : looper.l,codec->self,0);
+  if (!queue_runnable_for(vm,event,false,0,looper.l==looper_main(vm) ? 0 : looper.l,codec->self,0)) return false;
+  if (posted_event) *posted_event = event;
+  return true;
 }
 
 static bool codec_pending_rendered(struct dvm *vm,int index,void *arg)
@@ -43522,10 +44036,9 @@ static void codec_pump_active(struct dvm *vm)
     next=codec->next;
     int64_t rendered_pts=0,rendered_ns=0;
     while(lm_codec_dequeue_rendered(codec->backend,&rendered_pts,&rendered_ns)) {
-      int before=vm->npending;
-      if(!codec_post_event(vm,codec,MC_EVENT_RENDERED,0,0)) return;
-      if(vm->npending>before) {
-        dvm_ref event=vm->pending_threads[vm->npending-1];
+      dvm_ref event;
+      if(!codec_post_event(vm,codec,MC_EVENT_RENDERED,0,0,&event)) return;
+      if(event) {
         (void)(dvm_set_field)(vm,event,"presentationTimeUs","J",(union dvm_value) {
           .j=rendered_pts
         });
@@ -43553,7 +44066,7 @@ static void codec_pump_active(struct dvm *vm)
       (void)(dvm_set_field)(vm,exception,"detailMessage","Ljava/lang/String;",(union dvm_value) {
         .l=dvm_new_string(vm,"native decoder failed")
       });
-      if(!codec_post_event(vm,codec,MC_EVENT_ERROR,0,exception)) return;
+      if(!codec_post_event(vm,codec,MC_EVENT_ERROR,0,exception,NULL)) return;
       continue;
     }
     /* Bound each pass by the finite buffer pools; callbacks never run here. */
@@ -43564,7 +44077,7 @@ static void codec_pump_active(struct dvm *vm)
       if(index==LM_INFO_TRY_AGAIN_LATER) break;
       if(index==LM_INFO_OUTPUT_FORMAT_CHANGED) {
         union dvm_value format= {0};
-        if(!mc_getOutputFormat(vm,codec->self,NULL,0,&format) || !codec_post_event(vm,codec,MC_EVENT_FORMAT,0,format.l)) return;
+        if(!mc_getOutputFormat(vm,codec->self,NULL,0,&format) || !codec_post_event(vm,codec,MC_EVENT_FORMAT,0,format.l,NULL)) return;
       } else if(index>=0) {
         dvm_ref info=dvm_new_object(vm,dvm_find_class(vm,"android/media/MediaCodec$BufferInfo"));
         rt_set_int(vm,info,"size",size);
@@ -43572,13 +44085,13 @@ static void codec_pump_active(struct dvm *vm)
         (void)(dvm_set_field)(vm,info,"presentationTimeUs","J",(union dvm_value) {
           .j=pts
         });
-        if(!codec_post_event(vm,codec,MC_EVENT_OUTPUT,index,info)) return;
+        if(!codec_post_event(vm,codec,MC_EVENT_OUTPUT,index,info,NULL)) return;
       }
     }
     for(int i=0; !codec->input_eos && i<MEDIA_IN_BUFS; ++i) {
       int index=lm_codec_dequeue_input(codec->backend);
       if(index<0) break;
-      if(!codec_post_event(vm,codec,MC_EVENT_INPUT,index,0)) return;
+      if(!codec_post_event(vm,codec,MC_EVENT_INPUT,index,0,NULL)) return;
     }
   }
 }
@@ -44344,7 +44857,7 @@ static bool audio_caps_channels(struct dvm *vm,dvm_ref self,
   (void)self;
   (void)args;
   (void)nargs;
-  RETI(!strcmp(builtin_name(),"getMinInputChannelCount") ? 1 : LM_AAC_MAX_CHANNELS);
+  RETI(builtin_is("getMinInputChannelCount") ? 1 : LM_AAC_MAX_CHANNELS);
 }
 
 static bool audio_caps_rates(struct dvm *vm,dvm_ref self,
@@ -44354,7 +44867,7 @@ static bool audio_caps_rates(struct dvm *vm,dvm_ref self,
   (void)nargs;
   size_t count;
   const int32_t *rates=lm_aac_sample_rates(&count);
-  if(!strcmp(builtin_name(),"isSampleRateSupported")) {
+  if(builtin_is("isSampleRateSupported")) {
     for(size_t i=0; i<count; ++i) if(rates[i]==ARG(0).i) RETI(1);
     RETI(0);
   }
@@ -44372,7 +44885,7 @@ static bool audio_caps_ranges(struct dvm *vm,dvm_ref self,
   (void)nargs;
   size_t count;
   const int32_t *rates=lm_aac_sample_rates(&count);
-  bool channels=!strcmp(builtin_name(),"getInputChannelCountRanges");
+  bool channels=builtin_is("getInputChannelCountRanges");
   if(channels) count=1;
   dvm_ref array=dvm_new_array(vm,'L',"Landroid/util/Range;",(uint32_t)count);
   if(!array) return false;
@@ -44460,7 +44973,27 @@ struct rt_player {
   uint64_t         pcm_played_base;       /* track frames played at pcm_pos==start */
   size_t           pcm_start;             /* frame playback (re)started from */
   struct luna_audio_track *track;
+  struct dvm      *owner;           /* VM that created it (for dvm_media_finish) */
+  struct rt_player *all_prev, *all_next;   /* every live player, released or not */
 };
+
+static struct rt_player *g_mp_all;   /* guarded by the interpreter lock */
+
+static void player_all_add(struct dvm *vm, struct rt_player *p)
+{
+  p->owner = vm;
+  p->all_next = g_mp_all;
+  if (g_mp_all) g_mp_all->all_prev = p;
+  g_mp_all = p;
+}
+
+static void player_all_remove(struct rt_player *p)
+{
+  if (p->all_prev) p->all_prev->all_next = p->all_next;
+  else if (g_mp_all == p) g_mp_all = p->all_next;
+  if (p->all_next) p->all_next->all_prev = p->all_prev;
+  p->all_prev = p->all_next = NULL;
+}
 
 static void player_tick(struct dvm *vm, dvm_ref self, struct rt_player *p);
 static void player_complete(struct dvm *vm, dvm_ref self, struct rt_player *p);
@@ -44695,6 +45228,7 @@ static bool mplayer_init(struct dvm *vm, dvm_ref self,
   });
   union dvm_value v = { .j = (int64_t)(uintptr_t)p };
   (void)(dvm_set_field)(vm, self, "player", "J", v);
+  player_all_add(vm, p);
   RETV();
 }
 
@@ -45045,6 +45579,7 @@ static bool mplayer_release(struct dvm *vm, dvm_ref self,
   if (p) {
     player_unregister_active(vm, self);
     player_close_media(p);
+    player_all_remove(p);
     free(p);
     union dvm_value z = { .j = 0 };
     (void)(dvm_set_field)(vm, self, "player", "J", z);
@@ -45055,6 +45590,24 @@ static bool mplayer_release(struct dvm *vm, dvm_ref self,
     });
   }
   RETV();
+}
+
+/* Players the guest never released: the VM owns what is still registered when
+ * it goes away, so the native player (codec, mp4 reader, PCM) is freed here.
+ * The Java object itself dies with the heap. */
+void dvm_media_finish(struct dvm *vm)
+{
+  for (struct rt_player *p = g_mp_all, *next; p; p = next) {
+    next = p->all_next;
+    if (p->owner != vm) continue;
+    player_close_media(p);
+    player_all_remove(p);
+    free(p);
+  }
+  for (int i = 0; i < g_nmp_active;) {   /* drop registrations of this VM */
+    if (g_mp_active[i].vm == vm) player_unregister_active(vm, g_mp_active[i].self);
+    else ++i;
+  }
 }
 
 static bool mplayer_isPlaying(struct dvm *vm, dvm_ref self,
@@ -45970,6 +46523,443 @@ static const struct rt_method rt_mediaextractor[] = {
   M_END,
 };
 
+/*
+ * Copyright © 2026 Yuichiro Nakada / Project Lunaria
+ *
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+/*
+ * android.media.MediaDrm over the platform's own DRM plugin.
+ *
+ * On a device MediaDrm is a thin Java face: its JNI layer hands byte arrays and strings to the
+ * android::DrmPlugin that the vendor's libwvdrmengine.so exports.  Here that plugin is the same
+ * binary, linked into the ARM64 guest (arm_exec.cpp); each method below only marshals Java values to
+ * libutils objects and back, and turns the plugin's status_t into the exceptions the JNI layer throws.
+ */
+
+#define DRM_PLUGIN "_ZN5wvdrm11WVDrmPlugin"
+#define DRM_PLUGIN_CONST "_ZNK5wvdrm11WVDrmPlugin"
+
+static const struct rt_field rt_media_drm_fields[] = { { "plugin", "J" }, F_END };
+static const struct rt_field rt_drm_request_fields[] = {
+  { "data", "[B" }, { "defaultUrl", "Ljava/lang/String;" }, { "requestType", "I" }, F_END
+};
+static const struct rt_field rt_drm_crypto_session_fields[] = {
+  { "drm", "Landroid/media/MediaDrm;" }, { "session", "[B" }, F_END
+};
+
+/* frameworks/av/include/media/stagefright/MediaErrors.h */
+enum {
+  DRM_ERR_SESSION_NOT_OPENED = -2003,
+  DRM_ERR_NOT_PROVISIONED = -2008,
+  DRM_ERR_DEVICE_REVOKED = -2009,
+  DRM_ERR_RESOURCE_BUSY = -2010
+};
+
+/* android_media_MediaDrm.cpp throwExceptionAsNecessary(): the exception a failed call raises. */
+static bool drm_check(struct dvm *vm, int status, const char *what)
+{
+  if (status == 0) return true;
+  const char *cls = "java/lang/IllegalStateException";
+  switch (status) {
+  case DRM_ERR_NOT_PROVISIONED: cls = "android/media/NotProvisionedException"; break;
+  case DRM_ERR_RESOURCE_BUSY: cls = "android/media/ResourceBusyException"; break;
+  case DRM_ERR_DEVICE_REVOKED: cls = "android/media/DeniedByServerException"; break;
+  case -EINVAL: cls = "java/lang/IllegalArgumentException"; break;
+  default: break;
+  }
+  dvm__throw(vm, cls, "%s failed (status %d)", what, status);
+  return false;
+}
+
+static uint64_t drm_plugin(struct dvm *vm, dvm_ref self)
+{
+  union dvm_value v;
+  memset(&v, 0, sizeof v);
+  (void)(dvm_get_field)(vm, self, "plugin", "J", &v);
+  if (!v.j) dvm__throw(vm, "java/lang/IllegalStateException", "MediaDrm is released");
+  return (uint64_t)v.j;
+}
+
+static dvm_ref drm_bytes(struct dvm *vm, const uint8_t *data, size_t n)
+{
+  dvm_ref a = dvm_new_array(vm, 'B', NULL, (uint32_t)n);
+  if (a && n) memcpy(dvm_array_data(vm, a), data, n);
+  return a;
+}
+
+static struct drm_arg drm_in_bytes(struct dvm *vm, dvm_ref array)
+{
+  struct drm_arg a = { .kind = 'v' };
+  if (array) {
+    a.p = dvm_array_data(vm, array);
+    a.n = dvm_array_length(vm, array);
+  }
+  return a;
+}
+
+static bool media_drm_init(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)out;
+  dvm_ref uuid = ARG(0).l;
+  if (!uuid) {
+    dvm__throw(vm, "java/lang/NullPointerException", "uuid is null");
+    return false;
+  }
+  uint64_t halves[2];
+  uuid_bits(vm, uuid, &halves[0], &halves[1]);
+  uint8_t bytes[16];
+  for (int i = 0; i < 16; ++i) bytes[i] = (uint8_t)(halves[i / 8] >> (8 * (7 - i % 8)));
+  uint64_t plugin = 0;
+  if (arm_exec_drm_open(bytes, &plugin)) {
+    dvm__throw(vm, "android/media/UnsupportedSchemeException", "Failed to instantiate drm object.");
+    return false;
+  }
+  union dvm_value v = { .j = (int64_t)plugin };
+  return (dvm_set_field)(vm, self, "plugin", "J", v);
+}
+
+static bool media_drm_close(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)args; (void)nargs; (void)out;
+  union dvm_value v;
+  memset(&v, 0, sizeof v);
+  (void)(dvm_get_field)(vm, self, "plugin", "J", &v);
+  if (v.j) arm_exec_drm_close((uint64_t)v.j);
+  v.j = 0;
+  return (dvm_set_field)(vm, self, "plugin", "J", v);
+}
+
+static bool media_drm_get_string(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)nargs;
+  uint64_t plugin = drm_plugin(vm, self);
+  if (!plugin) return false;
+  char value[512] = "";
+  struct drm_arg a[2] = { { .kind = 's', .s = dvm_string_utf8(vm, ARG(0).l) },
+                          { .kind = 'S', .sout = value, .smax = sizeof value } };
+  if (!drm_check(vm, arm_exec_drm_invoke(plugin, DRM_PLUGIN_CONST "17getPropertyStringERKN7android7String8ERS2_", a, 2),
+                 "getPropertyString")) return false;
+  RETL(dvm_new_string(vm, value));
+}
+
+static bool media_drm_get_bytes(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)nargs;
+  uint64_t plugin = drm_plugin(vm, self);
+  if (!plugin) return false;
+  uint8_t *data = NULL;
+  size_t n = 0;
+  struct drm_arg a[2] = { { .kind = 's', .s = dvm_string_utf8(vm, ARG(0).l) },
+                          { .kind = 'V', .out = &data, .outn = &n } };
+  const int st = arm_exec_drm_invoke(plugin, DRM_PLUGIN_CONST "20getPropertyByteArrayERKN7android7String8ERNS1_6VectorIhEE", a, 2);
+  dvm_ref r = st == 0 ? drm_bytes(vm, data, n) : 0;
+  free(data);
+  if (!drm_check(vm, st, "getPropertyByteArray")) return false;
+  RETL(r);
+}
+
+static bool media_drm_set_string(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)nargs; (void)out;
+  uint64_t plugin = drm_plugin(vm, self);
+  if (!plugin) return false;
+  struct drm_arg a[2] = { { .kind = 's', .s = dvm_string_utf8(vm, ARG(0).l) },
+                          { .kind = 's', .s = dvm_string_utf8(vm, ARG(1).l) } };
+  return drm_check(vm, arm_exec_drm_invoke(plugin, DRM_PLUGIN "17setPropertyStringERKN7android7String8ES4_", a, 2),
+                   "setPropertyString");
+}
+
+static bool media_drm_set_bytes(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)nargs; (void)out;
+  uint64_t plugin = drm_plugin(vm, self);
+  if (!plugin) return false;
+  struct drm_arg a[2] = { { .kind = 's', .s = dvm_string_utf8(vm, ARG(0).l) }, drm_in_bytes(vm, ARG(1).l) };
+  return drm_check(vm, arm_exec_drm_invoke(plugin, DRM_PLUGIN "20setPropertyByteArrayERKN7android7String8ERKNS1_6VectorIhEE", a, 2),
+                   "setPropertyByteArray");
+}
+
+static bool media_drm_open_session(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)args; (void)nargs;
+  uint64_t plugin = drm_plugin(vm, self);
+  if (!plugin) return false;
+  uint8_t *data = NULL;
+  size_t n = 0;
+  struct drm_arg a[1] = { { .kind = 'V', .out = &data, .outn = &n } };
+  const int st = arm_exec_drm_invoke(plugin, DRM_PLUGIN "11openSessionERN7android6VectorIhEE", a, 1);
+  dvm_ref r = st == 0 ? drm_bytes(vm, data, n) : 0;
+  free(data);
+  if (!drm_check(vm, st, "openSession")) return false;
+  RETL(r);
+}
+
+static bool media_drm_close_session(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)nargs; (void)out;
+  uint64_t plugin = drm_plugin(vm, self);
+  if (!plugin) return false;
+  struct drm_arg a[1] = { drm_in_bytes(vm, ARG(0).l) };
+  return drm_check(vm, arm_exec_drm_invoke(plugin, DRM_PLUGIN "12closeSessionERKN7android6VectorIhEE", a, 1), "closeSession");
+}
+
+static dvm_ref drm_request_new(struct dvm *vm, const char *desc, const uint8_t *data, size_t n, const char *url, int type)
+{
+  struct dvm_class *c = dvm__class_by_desc(vm, desc);
+  dvm_ref r = c ? dvm_new_object(vm, c) : 0;
+  if (!r) return 0;
+  union dvm_value v = { .l = drm_bytes(vm, data, n) };
+  (void)(dvm_set_field)(vm, r, "data", "[B", v);
+  v.l = dvm_new_string(vm, url);
+  (void)(dvm_set_field)(vm, r, "defaultUrl", "Ljava/lang/String;", v);
+  v.i = type;
+  (void)(dvm_set_field)(vm, r, "requestType", "I", v);
+  return r;
+}
+
+static bool media_drm_provision_request(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)args; (void)nargs;
+  uint64_t plugin = drm_plugin(vm, self);
+  if (!plugin) return false;
+  uint8_t *data = NULL;
+  size_t n = 0;
+  char url[1024] = "";
+  struct drm_arg a[4] = { { .kind = 's', .s = "" }, { .kind = 's', .s = "" },
+                          { .kind = 'V', .out = &data, .outn = &n },
+                          { .kind = 'S', .sout = url, .smax = sizeof url } };
+  const int st = arm_exec_drm_invoke(plugin,
+      DRM_PLUGIN "19getProvisionRequestERKN7android7String8ES4_RNS1_6VectorIhEERS2_", a, 4);
+  dvm_ref r = st == 0 ? drm_request_new(vm, "Landroid/media/MediaDrm$ProvisionRequest;", data, n, url, 0) : 0;
+  free(data);
+  if (!drm_check(vm, st, "getProvisionRequest")) return false;
+  RETL(r);
+}
+
+static bool media_drm_provide_provision(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)nargs; (void)out;
+  uint64_t plugin = drm_plugin(vm, self);
+  if (!plugin) return false;
+  uint8_t *cert = NULL, *wrapped = NULL;
+  size_t ncert = 0, nwrapped = 0;
+  struct drm_arg a[3] = { drm_in_bytes(vm, ARG(0).l),
+                          { .kind = 'V', .out = &cert, .outn = &ncert },
+                          { .kind = 'V', .out = &wrapped, .outn = &nwrapped } };
+  const int st = arm_exec_drm_invoke(plugin,
+      DRM_PLUGIN "24provideProvisionResponseERKN7android6VectorIhEERS3_S6_", a, 3);
+  free(cert);
+  free(wrapped);
+  return drm_check(vm, st, "provideProvisionResponse");
+}
+
+/* getKeyRequest(byte[] scope, byte[] init, String mimeType, int keyType, HashMap optionalParameters) */
+static bool media_drm_key_request(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)nargs;
+  uint64_t plugin = drm_plugin(vm, self);
+  if (!plugin) return false;
+  /* MediaDrm.KEY_TYPE_* to android::DrmPlugin::KeyType (Offline, Streaming, Release). */
+  static const int key_type[] = { 0, 1, 0, 2 };
+  const int java_type = ARG(3).i;
+  uint8_t *data = NULL;
+  size_t n = 0;
+  char url[1024] = "";
+  int32_t request_type = 0;
+  struct drm_arg a[8] = { drm_in_bytes(vm, ARG(0).l), drm_in_bytes(vm, ARG(1).l),
+                          { .kind = 's', .s = ARG(2).l ? dvm_string_utf8(vm, ARG(2).l) : "" },
+                          { .kind = 'i', .i = java_type >= 1 && java_type <= 3 ? key_type[java_type] : 1 },
+                          { .kind = 'k' },
+                          { .kind = 'V', .out = &data, .outn = &n },
+                          { .kind = 'S', .sout = url, .smax = sizeof url },
+                          { .kind = 'I', .iout = &request_type } };
+  const int st = arm_exec_drm_invoke(plugin,
+      DRM_PLUGIN "13getKeyRequestERKN7android6VectorIhEES5_RKNS1_7String8ENS1_9DrmPlugin7KeyTypeERKNS1_11KeyedVectorIS6_S6_EERS3_RS6_PNS9_14KeyRequestTypeE",
+      a, 8);
+  /* DrmPlugin::KeyRequestType: Initial, Renewal, Release, None, Update  ->  MediaDrm.REQUEST_TYPE_* 0..4 */
+  dvm_ref r = st == 0 ? drm_request_new(vm, "Landroid/media/MediaDrm$KeyRequest;", data, n, url, request_type) : 0;
+  free(data);
+  if (!drm_check(vm, st, "getKeyRequest")) return false;
+  RETL(r);
+}
+
+static bool media_drm_provide_key_response(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)nargs;
+  uint64_t plugin = drm_plugin(vm, self);
+  if (!plugin) return false;
+  uint8_t *data = NULL;
+  size_t n = 0;
+  struct drm_arg a[3] = { drm_in_bytes(vm, ARG(0).l), drm_in_bytes(vm, ARG(1).l),
+                          { .kind = 'V', .out = &data, .outn = &n } };
+  const int st = arm_exec_drm_invoke(plugin, DRM_PLUGIN "18provideKeyResponseERKN7android6VectorIhEES5_RS3_", a, 3);
+  dvm_ref r = st == 0 ? drm_bytes(vm, data, n) : 0;
+  free(data);
+  if (!drm_check(vm, st, "provideKeyResponse")) return false;
+  RETL(r);
+}
+
+static bool media_drm_remove_keys(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)nargs; (void)out;
+  uint64_t plugin = drm_plugin(vm, self);
+  if (!plugin) return false;
+  struct drm_arg a[1] = { drm_in_bytes(vm, ARG(0).l) };
+  return drm_check(vm, arm_exec_drm_invoke(plugin, DRM_PLUGIN "10removeKeysERKN7android6VectorIhEE", a, 1), "removeKeys");
+}
+
+/* getCryptoSession(byte[] sessionId, String cipherAlgorithm, String macAlgorithm) */
+static bool media_drm_crypto_session(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)nargs;
+  uint64_t plugin = drm_plugin(vm, self);
+  if (!plugin) return false;
+  struct drm_arg cipher[2] = { drm_in_bytes(vm, ARG(0).l), { .kind = 's', .s = dvm_string_utf8(vm, ARG(1).l) } };
+  if (!drm_check(vm, arm_exec_drm_invoke(plugin,
+          DRM_PLUGIN "18setCipherAlgorithmERKN7android6VectorIhEERKNS1_7String8E", cipher, 2), "setCipherAlgorithm"))
+    return false;
+  struct drm_arg mac[2] = { drm_in_bytes(vm, ARG(0).l), { .kind = 's', .s = dvm_string_utf8(vm, ARG(2).l) } };
+  if (!drm_check(vm, arm_exec_drm_invoke(plugin,
+          DRM_PLUGIN "15setMacAlgorithmERKN7android6VectorIhEERKNS1_7String8E", mac, 2), "setMacAlgorithm"))
+    return false;
+  struct dvm_class *c = dvm__class_by_desc(vm, "Landroid/media/MediaDrm$CryptoSession;");
+  dvm_ref s = c ? dvm_new_object(vm, c) : 0;
+  if (!s) RETL(0);
+  union dvm_value v = { .l = self };
+  (void)(dvm_set_field)(vm, s, "drm", "Landroid/media/MediaDrm;", v);
+  v.l = ARG(0).l;
+  (void)(dvm_set_field)(vm, s, "session", "[B", v);
+  RETL(s);
+}
+
+static bool drm_session_parts(struct dvm *vm, dvm_ref self, uint64_t *plugin, dvm_ref *session)
+{
+  union dvm_value v;
+  memset(&v, 0, sizeof v);
+  (void)(dvm_get_field)(vm, self, "drm", "Landroid/media/MediaDrm;", &v);
+  *plugin = v.l ? drm_plugin(vm, v.l) : 0;
+  memset(&v, 0, sizeof v);
+  (void)(dvm_get_field)(vm, self, "session", "[B", &v);
+  *session = v.l;
+  return *plugin != 0;
+}
+
+/* CryptoSession.encrypt/decrypt(byte[] keyId, byte[] input, byte[] iv) and sign(keyId, message) */
+static bool media_drm_crypto_op(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)nargs;
+  const char *name = builtin_name();
+  uint64_t plugin;
+  dvm_ref session;
+  if (!drm_session_parts(vm, self, &plugin, &session)) return false;
+  const bool sign = dvm_streq(name, "sign");
+  const char *sym = sign ? DRM_PLUGIN "4signERKN7android6VectorIhEES5_S5_RS3_"
+                  : dvm_streq(name, "encrypt") ? DRM_PLUGIN "7encryptERKN7android6VectorIhEES5_S5_S5_RS3_"
+                  : DRM_PLUGIN "7decryptERKN7android6VectorIhEES5_S5_S5_RS3_";
+  uint8_t *data = NULL;
+  size_t n = 0;
+  struct drm_arg a[5] = { drm_in_bytes(vm, session), drm_in_bytes(vm, ARG(0).l), drm_in_bytes(vm, ARG(1).l) };
+  int count;
+  if (sign) {
+    a[3] = (struct drm_arg){ .kind = 'V', .out = &data, .outn = &n };
+    count = 4;
+  } else {
+    a[3] = drm_in_bytes(vm, ARG(2).l);
+    a[4] = (struct drm_arg){ .kind = 'V', .out = &data, .outn = &n };
+    count = 5;
+  }
+  const int st = arm_exec_drm_invoke(plugin, sym, a, count);
+  dvm_ref r = st == 0 ? drm_bytes(vm, data, n) : 0;
+  free(data);
+  if (!drm_check(vm, st, name)) return false;
+  RETL(r);
+}
+
+/* CryptoSession.verify(byte[] keyId, byte[] message, byte[] signature) */
+static bool media_drm_crypto_verify(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)nargs;
+  uint64_t plugin;
+  dvm_ref session;
+  if (!drm_session_parts(vm, self, &plugin, &session)) return false;
+  int32_t match = 0;
+  struct drm_arg a[5] = { drm_in_bytes(vm, session), drm_in_bytes(vm, ARG(0).l), drm_in_bytes(vm, ARG(1).l),
+                          drm_in_bytes(vm, ARG(2).l), { .kind = 'z', .iout = &match } };
+  if (!drm_check(vm, arm_exec_drm_invoke(plugin, DRM_PLUGIN "6verifyERKN7android6VectorIhEES5_S5_S5_Rb", a, 5), "verify"))
+    return false;
+  RETI(match);
+}
+
+static bool drm_request_get(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)args; (void)nargs;
+  const char *name = builtin_name();
+  union dvm_value v;
+  memset(&v, 0, sizeof v);
+  if (dvm_streq(name, "getData")) (void)(dvm_get_field)(vm, self, "data", "[B", &v);
+  else if (dvm_streq(name, "getDefaultUrl")) (void)(dvm_get_field)(vm, self, "defaultUrl", "Ljava/lang/String;", &v);
+  else (void)(dvm_get_field)(vm, self, "requestType", "I", &v);
+  *out = v;
+  return true;
+}
+
+/* MediaDrm.isCryptoSchemeSupported(UUID[, String mimeType[, int securityLevel]]): the platform plugin
+ * decides (arm_exec_drm_is_scheme_supported), exactly as MediaPlayerService's DrmHal does. */
+static bool media_drm_scheme_supported(struct dvm *vm, dvm_ref self,
+                                       const union dvm_value *args, int nargs,
+                                       union dvm_value *out)
+{
+  (void)self;
+  dvm_ref uuid = ARG(0).l;
+  if (!uuid) {
+    dvm__throw(vm, "java/lang/NullPointerException", "uuid is null");
+    return false;
+  }
+  uint64_t halves[2];
+  uuid_bits(vm, uuid, &halves[0], &halves[1]);
+  uint8_t bytes[16];
+  for (int i = 0; i < 16; ++i) bytes[i] = (uint8_t)(halves[i / 8] >> (8 * (7 - i % 8)));
+  char mime[128] = "";
+  if (nargs > 1 && ARG(1).l) {
+    const char *text = dvm_string_utf8(vm, ARG(1).l);
+    if (text) snprintf(mime, sizeof mime, "%s", text);
+  }
+  RETI(arm_exec_drm_is_scheme_supported(bytes, mime));
+}
+
+static const struct rt_method rt_media_drm[] = {
+  SM("isCryptoSchemeSupported", "(Ljava/util/UUID;)Z", media_drm_scheme_supported),
+  SM("isCryptoSchemeSupported", "(Ljava/util/UUID;Ljava/lang/String;)Z", media_drm_scheme_supported),
+  SM("isCryptoSchemeSupported", "(Ljava/util/UUID;Ljava/lang/String;I)Z", media_drm_scheme_supported),
+  M("<init>", "(Ljava/util/UUID;)V", media_drm_init),
+  M("close", "()V", media_drm_close), M("release", "()V", media_drm_close),
+  M("getPropertyString", "(Ljava/lang/String;)Ljava/lang/String;", media_drm_get_string),
+  M("getPropertyByteArray", "(Ljava/lang/String;)[B", media_drm_get_bytes),
+  M("setPropertyString", "(Ljava/lang/String;Ljava/lang/String;)V", media_drm_set_string),
+  M("setPropertyByteArray", "(Ljava/lang/String;[B)V", media_drm_set_bytes),
+  M("openSession", "()[B", media_drm_open_session),
+  M("closeSession", "([B)V", media_drm_close_session),
+  M("getProvisionRequest", "()Landroid/media/MediaDrm$ProvisionRequest;", media_drm_provision_request),
+  M("provideProvisionResponse", "([B)V", media_drm_provide_provision),
+  M("getKeyRequest", "([B[BLjava/lang/String;ILjava/util/HashMap;)Landroid/media/MediaDrm$KeyRequest;", media_drm_key_request),
+  M("provideKeyResponse", "([B[B)[B", media_drm_provide_key_response),
+  M("removeKeys", "([B)V", media_drm_remove_keys),
+  M("getCryptoSession", "([BLjava/lang/String;Ljava/lang/String;)Landroid/media/MediaDrm$CryptoSession;", media_drm_crypto_session),
+  M_END
+};
+static const struct rt_method rt_drm_request[] = {
+  M("getData", "()[B", drm_request_get), M("getDefaultUrl", "()Ljava/lang/String;", drm_request_get),
+  M("getRequestType", "()I", drm_request_get), M_END
+};
+static const struct rt_method rt_drm_crypto_session[] = {
+  M("encrypt", "([B[B[B)[B", media_drm_crypto_op), M("decrypt", "([B[B[B)[B", media_drm_crypto_op),
+  M("sign", "([B[B)[B", media_drm_crypto_op), M("verify", "([B[B[B)Z", media_drm_crypto_verify), M_END
+};
+
 /* --- android.opengl.EGL14 ------------------------------------------------ *
  *
  * Android drives one EGL through two APIs: the C one for native code and this
@@ -46383,11 +47373,11 @@ static bool egl10_display(struct dvm *vm, dvm_ref self,
 {
   (void)self;
   const char *method = builtin_name();
-  if (!strcmp(method, "eglGetCurrentContext"))
+  if (dvm_streq(method,"eglGetCurrentContext"))
     RETL(egl_obj(vm, EGL10_CONTEXT_IMPL, arm_exec_egl_get_current_context()));
-  if (!strcmp(method, "eglGetCurrentSurface"))
+  if (dvm_streq(method,"eglGetCurrentSurface"))
     RETL(egl_obj(vm, EGL10_SURFACE_IMPL, arm_exec_egl_get_current_surface()));
-  if (!strcmp(method, "eglGetCurrentDisplay"))
+  if (dvm_streq(method,"eglGetCurrentDisplay"))
     RETL(egl_obj(vm, EGL10_DISPLAY_IMPL, arm_exec_egl_get_current_display()));
   if (ARG(0).l) {
     dvm__throw(vm, "java/lang/UnsupportedOperationException", "native display");
@@ -46418,7 +47408,7 @@ static bool egl10_configs(struct dvm *vm, dvm_ref self,
                           const union dvm_value *args, int nargs, union dvm_value *out)
 {
   (void)self;
-  bool choose = !strcmp(builtin_name(), "eglChooseConfig");
+  bool choose = builtin_is("eglChooseConfig");
   int at = choose ? 2 : 1;
   dvm_ref array = ARG(at).l;
   int size = ARG(at+1).i;
@@ -46453,8 +47443,8 @@ static bool egl10_create(struct dvm *vm, dvm_ref self,
 {
   (void)self;
   const char *method = builtin_name();
-  const bool context = !strcmp(method, "eglCreateContext");
-  const bool window = !strcmp(method, "eglCreateWindowSurface");
+  const bool context = dvm_streq(method,"eglCreateContext");
+  const bool window = dvm_streq(method,"eglCreateWindowSurface");
   int32_t attrs[128];
   /* (display, config, share, attribs) / (display, config, attribs) / (display, config, window, attribs) */
   const int32_t *attr = egl_attribs(vm, ARG(context || window ? 3 : 2).l, 0, attrs, 128);
@@ -48118,7 +49108,7 @@ static bool x_fcmp(struct dvm *vm, dvm_ref self, const union dvm_value *args, in
   (void)nargs;
   const char *name = builtin_name();
   union dvm_value intent = { 0 };
-  if (!strcmp(name, "<init>")) {
+  if (dvm_streq(name,"<init>")) {
     union dvm_value h = { 0 };
     if (!ARG(0).l) {
       dvm__throw(vm, "java/lang/NullPointerException", "intent");
@@ -48130,8 +49120,8 @@ static bool x_fcmp(struct dvm *vm, dvm_ref self, const union dvm_value *args, in
     RETV();
   }
   (void)(dvm_get_field)(vm, self, "intent", "Landroid/content/Intent;", &intent);
-  if (!strcmp(name, "getIntent")) RETL(intent.l);
-  if (!strcmp(name, "hashCode")) return (dvm_get_field)(vm, self, "hash", "I", out);
+  if (dvm_streq(name,"getIntent")) RETL(intent.l);
+  if (dvm_streq(name,"hashCode")) return (dvm_get_field)(vm, self, "hash", "I", out);
   /* equals(Object) */
   struct dvm_object *o = ARG(0).l ? dvm__obj(vm, ARG(0).l) : NULL, *me = dvm__obj(vm, self);
   if (!o || !me || o->cls != me->cls) RETI(0);
@@ -48188,7 +49178,7 @@ static bool intent_clone_value(struct dvm *vm,dvm_ref self,const union dvm_value
   (void)args;
   (void)nargs;
   dvm_ref copy=dvm_new_object(vm,dvm_find_class(vm,"android/content/Intent"));
-  if(!copy || !intent_copy_into(vm,copy,self,!strcmp(builtin_name(),"cloneFilter"))) return false;
+  if(!copy || !intent_copy_into(vm,copy,self,builtin_is("cloneFilter"))) return false;
   RETL(copy);
 }
 static const struct rt_method rt_intent[] = {
@@ -48436,7 +49426,7 @@ static bool mime_mapping(struct dvm *vm, dvm_ref self,
   (void)self;
   (void)nargs;
   const char *name = builtin_name();
-  bool from_mime = !strcmp(name, "hasMimeType") || !strcmp(name, "getExtensionFromMimeType");
+  bool from_mime = dvm_streq(name,"hasMimeType") || dvm_streq(name,"getExtensionFromMimeType");
   size_t length = 0;
   const char *input = ARG(0).l ? sdata(vm, ARG(0).l, &length) : NULL;
   const char *value = from_mime
@@ -49130,6 +50120,7 @@ static const struct rt_field rt_net_cookie_sfields[] = {
 };
 
 static const struct rt_method rt_net_cookie_handler[] = {
+  M("<init>", "()V", empty_void),
   SM("getDefault", "()Ljava/net/CookieHandler;", net_cookie_getDefault),
   SM("setDefault", "(Ljava/net/CookieHandler;)V", net_cookie_setDefault),
   M("get", "(Ljava/net/URI;Ljava/util/Map;)Ljava/util/Map;", net_cookie_get),
@@ -50487,11 +51478,11 @@ static bool files_symlink(struct dvm *vm,dvm_ref self,const union dvm_value *arg
   char mapped[DVM_PATH_MAX];
   const char *host=arm_exec_map_guest_path(path,mapped,sizeof mapped);
   int result=-1;
-  if (!strcmp(name,"isSymbolicLink")) {
+  if (dvm_streq(name,"isSymbolicLink")) {
     luna_file_info info;
     RETI(host && !luna_file_infoat(LUNA_AT_FDCWD,host,&info,LUNA_AT_NOFOLLOW) && (info.mode&0170000)==0120000);
   }
-  if (!strcmp(name,"createSymbolicLink")) {
+  if (dvm_streq(name,"createSymbolicLink")) {
     if (!ARG(2).l) {
       dvm__throw(vm,"java/lang/NullPointerException","attributes");
       return false;
@@ -51109,7 +52100,7 @@ static bool build_property(struct dvm *vm, dvm_ref self, const union dvm_value *
   (void)args;
   (void)nargs;
   const char *name = builtin_name();
-  const char *key = !strcmp(name, "getSerial") ? "ro.serialno" : "gsm.version.baseband";
+  const char *key = dvm_streq(name,"getSerial") ? "ro.serialno" : "gsm.version.baseband";
   const char *v = android_system_property(key);
   RETL(dvm_new_string(vm, v ? v : ""));
 }
@@ -52697,7 +53688,7 @@ static bool objects_hash(struct dvm *vm, dvm_ref self, const union dvm_value *ar
 {
   (void)self;
   (void)nargs;
-  const bool array = !strcmp(builtin_name(), "hash");
+  const bool array = builtin_is("hash");
   struct dvm_object *arr = array && ARG(0).l ? dvm__obj(vm, ARG(0).l) : NULL;
   const uint32_t count = array ? (arr ? arr->length : 0) : 1;
   int32_t h = array ? (arr ? 1 : 0) : 0;
@@ -52717,7 +53708,7 @@ static bool objects_null_test(struct dvm *vm, dvm_ref self, const union dvm_valu
   (void)vm;
   (void)self;
   (void)nargs;
-  RETI(!strcmp(builtin_name(), "isNull") ? ARG(0).l == 0 : ARG(0).l != 0);
+  RETI(builtin_is("isNull") ? ARG(0).l == 0 : ARG(0).l != 0);
 }
 
 static bool objects_non_null_else(struct dvm *vm, dvm_ref self, const union dvm_value *args,
@@ -53604,11 +54595,11 @@ static bool sublist_itr_op(struct dvm *vm, dvm_ref self,
     return false;
   }
   const char *name = builtin_name();
-  if (!strcmp(name, "hasNext")) RETI((uint32_t)it.cursor < v->size);
-  if (!strcmp(name, "hasPrevious")) RETI(it.cursor > 0);
-  if (!strcmp(name, "nextIndex")) RETI(it.cursor);
-  if (!strcmp(name, "previousIndex")) RETI(it.cursor - 1);
-  if (!strcmp(name, "next") || !strcmp(name, "previous")) {
+  if (dvm_streq(name,"hasNext")) RETI((uint32_t)it.cursor < v->size);
+  if (dvm_streq(name,"hasPrevious")) RETI(it.cursor > 0);
+  if (dvm_streq(name,"nextIndex")) RETI(it.cursor);
+  if (dvm_streq(name,"previousIndex")) RETI(it.cursor - 1);
+  if (dvm_streq(name,"next") || dvm_streq(name,"previous")) {
     bool forward = name[0] == 'n';
     int32_t index = forward ? it.cursor : it.cursor - 1;
     if (index < 0 || (uint32_t)index >= v->size) {
@@ -53619,7 +54610,7 @@ static bool sublist_itr_op(struct dvm *vm, dvm_ref self,
     list_itr_store(vm, self, forward ? index + 1 : index, index);
     RETL(value);
   }
-  bool add = !strcmp(name, "add"), set = !strcmp(name, "set");
+  bool add = dvm_streq(name,"add"), set = dvm_streq(name,"set");
   if (!add && it.last < 0) {
     dvm__throw(vm, "java/lang/IllegalStateException", "no last iterator element");
     return false;
@@ -53654,7 +54645,7 @@ static bool sublist_bulk(struct dvm *vm, dvm_ref self,
   struct rt_sublist *v = sublist_of(vm, self);
   if (!sublist_check(vm, v)) return false;
   const char *name = builtin_name();
-  bool add = !strcmp(name, "addAll"), contains = !strcmp(name, "containsAll");
+  bool add = dvm_streq(name,"addAll"), contains = dvm_streq(name,"containsAll");
   int32_t at = add && nargs == 2 ? ARG(0).i : (int32_t)v->size;
   if (add && (at < 0 || (uint32_t)at > v->size)) {
     dvm__throw(vm, "java/lang/IndexOutOfBoundsException", "index %d", at);
@@ -53705,7 +54696,7 @@ static bool sublist_bulk(struct dvm *vm, dvm_ref self,
       if (dvm_exception(vm)) return false;
     }
     if (!sublist_check(vm, v)) return false;
-    if (match == !strcmp(name, "removeAll")) {
+    if (match == dvm_streq(name,"removeAll")) {
       union dvm_value index = { .i = (int32_t)i };
       if (!remove || !dvm_call(vm, remove, self, &index, 1, &ignored)) return false;
       changed = true;
@@ -53722,7 +54713,7 @@ static bool sublist_value(struct dvm *vm, dvm_ref self,
   struct rt_sublist *v = sublist_of(vm, self);
   struct rt_list *root = sublist_check(vm, v);
   if (!root) return false;
-  bool equals = !strcmp(builtin_name(), "equals");
+  bool equals = builtin_is("equals");
   struct dvm_method *get = NULL;
   if (equals) {
     if (ARG(0).l == self) RETI(1);
@@ -53948,14 +54939,14 @@ static bool pq_head(struct dvm *vm,dvm_ref self,const union dvm_value *args,int 
   struct rt_list *q=list_of(vm,self);
   const char *name=builtin_name();
   if(!q->size) {
-    if(!strcmp(name,"remove") || !strcmp(name,"element")) {
+    if(dvm_streq(name,"remove") || dvm_streq(name,"element")) {
       dvm__throw(vm,"java/util/NoSuchElementException",NULL);
       return false;
     }
     RETL(0);
   }
   dvm_ref value=q->items[0],moved=0;
-  if((!strcmp(name,"poll") || !strcmp(name,"remove") || !strcmp(name,"take")) && !pq_remove_at(vm,self,0,&moved)) return false;
+  if((dvm_streq(name,"poll") || dvm_streq(name,"remove") || dvm_streq(name,"take")) && !pq_remove_at(vm,self,0,&moved)) return false;
   RETL(value);
 }
 static bool pq_find(struct dvm *vm,dvm_ref self,dvm_ref value,int32_t *index)
@@ -54262,7 +55253,7 @@ static bool pbq_put(struct dvm *vm,dvm_ref self,const union dvm_value *args,int 
   if(!pq_offer(vm,self,args,1,&accepted)) return false;
   (void)nargs;
   dvm_gil_notify_for(self);
-  if(!strcmp(builtin_name(),"put")) RETV();
+  if(builtin_is("put")) RETV();
   RETI(1);
 }
 
@@ -54517,10 +55508,10 @@ static bool am_lookup(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   (void)nargs;
   const char *n = builtin_name();
   struct am_find f = { .want = ARG(0).l };
-  f.by_value = !strcmp(n, "containsValue");
-  f.remove = !strcmp(n, "remove");
+  f.by_value = dvm_streq(n,"containsValue");
+  f.remove = dvm_streq(n,"remove");
   if (!am_each(vm, self, am_find_fn, &f)) return false;
-  if (!strcmp(n, "containsKey") || f.by_value) RETI(f.found);
+  if (dvm_streq(n,"containsKey") || f.by_value) RETI(f.found);
   RETL(f.found ? f.value : 0);
 }
 
@@ -54647,7 +55638,7 @@ static bool am_view(struct dvm *vm, dvm_ref self, const union dvm_value *args,
 {
   (void)args;
   (void)nargs;
-  const bool values = !strcmp(builtin_name(), "values");
+  const bool values = builtin_is("values");
   struct am_collect a = {
     coll_new_list(vm, values ? "Ljava/util/ArrayList;" : "Ljava/util/LinkedHashSet;"),
     values
@@ -57281,7 +58272,7 @@ static bool obs_setChanged(struct dvm *vm, dvm_ref self,
   (void)args;
   (void)nargs;
   (void)out;
-  union dvm_value v = { .i = !strcmp(builtin_name(), "setChanged") };
+  union dvm_value v = { .i = builtin_is("setChanged") };
   (void)(dvm_set_field)(vm, self, "changed", "Z", v);   /* setChanged / clearChanged */
   RETV();
 }
@@ -58446,7 +59437,9 @@ static bool pm_resolveProvider(struct dvm *vm,dvm_ref self,
         !lunaria_android_package_visible(&record)) continue;
     char path[4096], *rows=NULL;
     const char *apk=arm_exec_map_guest_path(record.source_dir,path,sizeof path);
-    if (!apk || luna_apk_provider_manifest(apk,record.name,&rows)) continue;
+    int parsed=-1;
+    if (apk) DVM_WITHOUT_GIL(vm, parsed=luna_apk_provider_manifest(apk,record.name,&rows));
+    if (parsed) continue;
     result=pm_find_provider(vm,rows,record.name,authority,flags);
     free(rows);
     if (result) break;
@@ -59092,14 +60085,14 @@ static bool storage_volume_value(struct dvm *vm,dvm_ref self,const union dvm_val
   (void)args;
   (void)nargs;
   const char *method=builtin_name();
-  if(!strcmp(method,"isPrimary") || !strcmp(method,"isEmulated"))RETI(1);
-  if(!strcmp(method,"isRemovable"))RETI(0);
-  if(!strcmp(method,"getUuid"))RETL(0); /* Primary emulated storage has no public fsUuid. */
-  if(!strcmp(method,"getStorageUuid"))RETL(storage_default_uuid(vm));
-  if(!strcmp(method,"getState"))RETL(dvm_new_string(vm,storage_primary_state()));
-  if(!strcmp(method,"getDescription"))RETL(dvm_new_string(vm,"Internal shared storage"));
-  if(!strcmp(method,"getPath"))RETL(dvm_new_string(vm,"/storage/emulated/0"));
-  if(!strcmp(method,"getDirectory") && strcmp(storage_primary_state(),"mounted"))RETL(0);
+  if(dvm_streq(method,"isPrimary") || dvm_streq(method,"isEmulated"))RETI(1);
+  if(dvm_streq(method,"isRemovable"))RETI(0);
+  if(dvm_streq(method,"getUuid"))RETL(0); /* Primary emulated storage has no public fsUuid. */
+  if(dvm_streq(method,"getStorageUuid"))RETL(storage_default_uuid(vm));
+  if(dvm_streq(method,"getState"))RETL(dvm_new_string(vm,storage_primary_state()));
+  if(dvm_streq(method,"getDescription"))RETL(dvm_new_string(vm,"Internal shared storage"));
+  if(dvm_streq(method,"getPath"))RETL(dvm_new_string(vm,"/storage/emulated/0"));
+  if(dvm_streq(method,"getDirectory") && strcmp(storage_primary_state(),"mounted"))RETL(0);
   dvm_ref file=dvm_new_object(vm,dvm_find_class(vm,"java/io/File"));
   if(!file)return false;
   (dvm_set_field)(vm,file,"path","Ljava/lang/String;",(union dvm_value) {
@@ -59135,7 +60128,7 @@ static bool storage_stats_space(struct dvm *vm,dvm_ref self,const union dvm_valu
 {
   (void)self;
   (void)nargs;
-  bool total=!strcmp(builtin_name(),"getTotalBytes");
+  bool total=builtin_is("getTotalBytes");
   if(!storage_uuid_valid(vm,ARG(0).l))return false;
   const char *backing=getenv("ANDROID_FILES_DIR");
   char mapped[DVM_PATH_MAX];
@@ -59869,7 +60862,7 @@ static bool signature_chars(struct dvm *vm,dvm_ref self,const union dvm_value *a
   }
   const unsigned char *data=dvm_array_data(vm,bytes.l);
   static const char hex[]="0123456789abcdef";
-  if(!strcmp(builtin_name(),"toCharsString")) {
+  if(builtin_is("toCharsString")) {
     char *text=malloc((size_t)length*2+1);
     if(!text) {
       dvm__throw(vm,"java/lang/OutOfMemoryError","signature hex");
@@ -59930,8 +60923,8 @@ static bool signing_info_signers(struct dvm *vm, dvm_ref self,
   (void)args;
   (void)nargs;
   union dvm_value signers = { 0 };
-  bool history = !strcmp(builtin_name(), "getSigningCertificateHistory") ||
-                 !strcmp(builtin_name(), "hasPastSigningCertificates");
+  bool history = builtin_is("getSigningCertificateHistory") ||
+                 builtin_is("hasPastSigningCertificates");
   (void)(dvm_get_field)(vm, self, history ? "history" : "signers",
                       "[Landroid/content/pm/Signature;", &signers);
   if (builtin_name()[0] == 'h') RETI(signers.l && dvm_array_length(vm, signers.l) > 1);
@@ -60401,7 +61394,7 @@ static bool window_set_lp_value(struct dvm *vm, dvm_ref self,
   (void)nargs;
   union dvm_value lp = { 0 };
   if (!window_get_attributes(vm, self, NULL, 0, &lp) || !lp.l) RETV();
-  if (!strcmp(builtin_name(), "setDimAmount")) {
+  if (builtin_is("setDimAmount")) {
     union dvm_value v = { .f = ARG(0).f };
     (void)(dvm_set_field)(vm, lp.l, "dimAmount", "F", v);
   } else {
@@ -60475,7 +61468,9 @@ static const struct rt_method rt_window[] = {
    * no decor to suppress, so refusing would only make callers take an error
    * path for a difference that does not exist here. */
   M("requestFeature", "(I)Z", ret_true),
-  M("setDecorFitsSystemWindows", "(Z)V", nop_void),
+  /* Whether the decor insets itself for the system bars.  There are none,
+   * so both settings lay out identically. */
+  M("setDecorFitsSystemWindows", "(Z)V", empty_void),
   /* Whether the system draws a scrim behind a transparent bar.  There is no
    * system bar to keep legible, so the request has nothing to change. */
   M("setStatusBarContrastEnforced", "(Z)V", empty_void),
@@ -60510,14 +61505,14 @@ static bool view_save_enabled(struct dvm *vm, dvm_ref self,
                               const union dvm_value *args, int nargs,
                               union dvm_value *out)
 {
-  if (!strcmp(builtin_name(), "setSaveEnabled") ||
-      !strcmp(builtin_name(), "setSaveFromParentEnabled")) {
+  if (builtin_is("setSaveEnabled") ||
+      builtin_is("setSaveFromParentEnabled")) {
     union dvm_value v = { .i = nargs && !ARG(0).i };
-    (void)(dvm_set_field)(vm, self, !strcmp(builtin_name(), "setSaveFromParentEnabled") ? "saveFromParentDisabled" : "saveDisabled", "Z", v);
+    (void)(dvm_set_field)(vm, self, builtin_is("setSaveFromParentEnabled") ? "saveFromParentDisabled" : "saveDisabled", "Z", v);
     RETV();
   }
   union dvm_value v = { 0 };
-  (void)(dvm_get_field)(vm, self, !strcmp(builtin_name(), "isSaveFromParentEnabled")
+  (void)(dvm_get_field)(vm, self, builtin_is("isSaveFromParentEnabled")
                       ? "saveFromParentDisabled" : "saveDisabled", "Z", &v);
   RETI(!v.i);
 }
@@ -61827,28 +62822,28 @@ static bool web_resource_get(struct dvm *vm, dvm_ref self,
   (void)args;
   (void)nargs;
   const char *name = builtin_name();
-  if (!strcmp(name, "getErrorCode")) {
+  if (dvm_streq(name,"getErrorCode")) {
     union dvm_value v = { 0 };
     (void)(dvm_get_field)(vm, self, "code", "I", &v);
     RETI(v.i);
   }
-  if (!strcmp(name, "isForMainFrame")) {
+  if (dvm_streq(name,"isForMainFrame")) {
     union dvm_value v = { 0 };
     (void)(dvm_get_field)(vm, self, "mainFrame", "Z", &v);
     RETI(v.i);
   }
-  if (!strcmp(name, "hasGesture") || !strcmp(name, "isRedirect")) RETI(0);
-  if (!strcmp(name, "getMethod")) RETL(dvm_new_string(vm, "GET"));
+  if (dvm_streq(name,"hasGesture") || dvm_streq(name,"isRedirect")) RETI(0);
+  if (dvm_streq(name,"getMethod")) RETL(dvm_new_string(vm, "GET"));
   union dvm_value v = { 0 };
-  if (!strcmp(name, "getRequestHeaders")) {
+  if (dvm_streq(name,"getRequestHeaders")) {
     (void)(dvm_get_field)(vm, self, "headers", "Ljava/util/Map;", &v);
     if (!v.l) {
       v.l = coll_new_map(vm);
       (void)(dvm_set_field)(vm, self, "headers", "Ljava/util/Map;", v);
     }
   } else {
-    (void)(dvm_get_field)(vm, self, !strcmp(name, "getUrl") ? "url" : "description",
-                        !strcmp(name, "getUrl") ? "Landroid/net/Uri;" : "Ljava/lang/CharSequence;", &v);
+    (void)(dvm_get_field)(vm, self, dvm_streq(name,"getUrl") ? "url" : "description",
+                        dvm_streq(name,"getUrl") ? "Landroid/net/Uri;" : "Ljava/lang/CharSequence;", &v);
   }
   RETL(v.l);
 }
@@ -63750,7 +64745,7 @@ static bool view_transition_alpha(struct dvm *vm, dvm_ref self,
   union dvm_value set = {0}, alpha = {.f=1.0f};
   (void)(dvm_get_field)(vm,self,"transitionAlphaSet","Z",&set);
   if (set.i) (void)(dvm_get_field)(vm,self,"transitionAlpha","F",&alpha);
-  if (!strcmp(builtin_name(),"getTransitionAlpha")) RETF(alpha.f);
+  if (builtin_is("getTransitionAlpha")) RETF(alpha.f);
   if (nargs && alpha.f != ARG(0).f) {
     (void)(dvm_set_field)(vm,self,"transitionAlpha","F",ARG(0));
     (void)(dvm_set_field)(vm,self,"transitionAlphaSet","Z",(union dvm_value) {
@@ -63957,8 +64952,8 @@ static bool vpa_translation(struct dvm *vm, dvm_ref self,
   union dvm_value view = {0};
   (void)(dvm_get_field)(vm, self, "view", "Landroid/view/View;", &view);
   const char *name = builtin_name();
-  unsigned property = !strcmp(name, "translationX") ? 1 : !strcmp(name, "translationY") ? 2
-                      : !strcmp(name, "scaleX") ? 3 : 4;
+  unsigned property = dvm_streq(name,"translationX") ? 1 : dvm_streq(name,"translationY") ? 2
+                      : dvm_streq(name,"scaleX") ? 3 : 4;
   if (view.l) vpa_begin(vm, self, view.l, ARG(0).f, property);
   RETL(self);
 }
@@ -63991,7 +64986,7 @@ static bool vpa_with_action(struct dvm *vm, dvm_ref self,
                             union dvm_value *out)
 {
   (void)nargs;
-  const char *field = !strcmp(builtin_name(), "withEndAction") ? "endAction" : "startAction";
+  const char *field = builtin_is("withEndAction") ? "endAction" : "startAction";
   (void)(dvm_set_field)(vm, self, field, "Ljava/lang/Runnable;", ARG(0));
   RETL(self);
 }
@@ -64273,7 +65268,7 @@ static bool view_offset_bounds(struct dvm *vm, dvm_ref self,
   (void)nargs;
   const int32_t offset = ARG(0).i;
   if (!offset) RETV();
-  const bool vertical = !strcmp(builtin_name(), "offsetTopAndBottom");
+  const bool vertical = builtin_is("offsetTopAndBottom");
   const char *fields[2] = { vertical ? "top" : "left",
                             vertical ? "bottom" : "right"
                           };
@@ -64308,7 +65303,7 @@ static bool view_input_flag(struct dvm *vm,dvm_ref self,const union dvm_value *a
 {
   (void)args;
   (void)nargs;
-  RETI(rt_get_int(vm,self,!strcmp(builtin_name(),"isFocusable") ? "focusable" : "clickable")!=0);
+  RETI(rt_get_int(vm,self,builtin_is("isFocusable") ? "focusable" : "clickable")!=0);
 }
 static bool npd_get_padding(struct dvm *vm, dvm_ref self,
                             const union dvm_value *args, int nargs,
@@ -64512,7 +65507,7 @@ static bool view_set_input_listener(struct dvm *vm,dvm_ref self,
                                     const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)nargs;
-  bool touch=!strcmp(builtin_name(),"setOnTouchListener");
+  bool touch=builtin_is("setOnTouchListener");
   (void)(dvm_set_field)(vm,self,touch ? "touchListener" : "focusChangeListener",
                       touch ? "Landroid/view/View$OnTouchListener;" : "Landroid/view/View$OnFocusChangeListener;",ARG(0));
   RETV();
@@ -65138,7 +66133,7 @@ static bool vg_remove_view(struct dvm *vm, dvm_ref self,
     }
   if (!found) RETV(); /* Null and foreign children are a no-op on Android. */
   if (!vg_remove_child(vm, self, child)) return false;
-  if (strcmp(builtin_name(), "removeViewInLayout")) {
+  if (!builtin_is("removeViewInLayout")) {
     struct dvm_method *m = dvm_find_method(vm, dvm_object_class(vm, self),
                                            "requestLayout", "()V");
     if (m && !dvm_call(vm, m, self, NULL, 0, out)) return false;
@@ -65163,7 +66158,7 @@ static bool vg_remove_all(struct dvm *vm, dvm_ref self,
 {
   (void)args;
   (void)nargs;
-  if (strcmp(builtin_name(),"removeAllViewsInLayout")) {
+  if (!builtin_is("removeAllViewsInLayout")) {
     struct dvm_method *m = dvm_find_method(vm, dvm_object_class(vm, self),"requestLayout", "()V");
     if (m && !dvm_call(vm, m, self, NULL, 0, out)) return false;
   }
@@ -65255,18 +66250,18 @@ static bool autofill_id_get(struct dvm *vm, dvm_ref self,
   (void)args;
   (void)nargs;
   const char *name = builtin_name();
-  if (!strcmp(name,"getVirtualChildLongId")) {
+  if (dvm_streq(name,"getVirtualChildLongId")) {
     union dvm_value child= {0};
     (void)(dvm_get_field)(vm,self,"virtualLongId","J",&child);
     RETJ(child.j);
   }
   int flags=autofill_id_int(vm,self,"flags");
-  if (!strcmp(name,"isVirtualInt")) RETI(!!(flags&1));
-  if (!strcmp(name,"isVirtualLong")) RETI(!!(flags&2));
-  if (!strcmp(name,"isNonVirtual")) RETI(!(flags&3));
-  if (!strcmp(name,"hasSession")) RETI(!!(flags&4));
-  RETI(autofill_id_int(vm,self,!strcmp(name,"getViewId") ? "viewId" :
-                       !strcmp(name,"getSessionId") ? "sessionId" : "virtualIntId"));
+  if (dvm_streq(name,"isVirtualInt")) RETI(!!(flags&1));
+  if (dvm_streq(name,"isVirtualLong")) RETI(!!(flags&2));
+  if (dvm_streq(name,"isNonVirtual")) RETI(!(flags&3));
+  if (dvm_streq(name,"hasSession")) RETI(!!(flags&4));
+  RETI(autofill_id_int(vm,self,dvm_streq(name,"getViewId") ? "viewId" :
+                       dvm_streq(name,"getSessionId") ? "sessionId" : "virtualIntId"));
 }
 static bool autofill_id_session(struct dvm *vm, dvm_ref self,
                                 const union dvm_value *args, int nargs,
@@ -65290,7 +66285,7 @@ static bool autofill_id_equal(struct dvm *vm, dvm_ref self,
   if (!other || dvm_object_class(vm,self)!=dvm_object_class(vm,other)) RETI(0);
   const char *fields[]= {"viewId","virtualIntId","sessionId"};
   const char *name=builtin_name();
-  int count=!strcmp(name,"equalsIgnoreSession") ? 2 : 3;
+  int count=dvm_streq(name,"equalsIgnoreSession") ? 2 : 3;
   for (int i=0; i<count; ++i)
     if (autofill_id_int(vm,self,fields[i])!=autofill_id_int(vm,other,fields[i])) RETI(0);
   union dvm_value a= {0}, b= {0};
@@ -65402,7 +66397,7 @@ static void margin_state_init(struct dvm *vm,dvm_ref self,dvm_ref source)
   margin_put(vm,self,"marginEnd",INT32_MIN);
   margin_put(vm,self,"marginFlags",MARGIN_LEFT_UNDEFINED|MARGIN_RIGHT_UNDEFINED);
   if(source && margin_instance(vm,source) &&
-      !( !strcmp(builtin_name(),"<init>") && strstr(builtin_sig(),"(Landroid/view/ViewGroup$LayoutParams;)") )) {
+      !( builtin_is("<init>") && strstr(builtin_sig(),"(Landroid/view/ViewGroup$LayoutParams;)") )) {
     const char *fields[]= {"leftMargin","topMargin","rightMargin","bottomMargin","marginStart","marginEnd","marginFlags"};
     for(size_t i=0; i<sizeof fields/sizeof *fields; ++i) margin_put(vm,self,fields[i],margin_value(vm,source,fields[i]));
   }
@@ -65431,10 +66426,10 @@ static bool margin_direction(struct dvm *vm,dvm_ref self,const union dvm_value *
     margin_put(vm,self,"marginFlags",flags);
   }
   const char *name=builtin_name();
-  if(!strcmp(name,"getLayoutDirection")) RETI(flags&3);
-  if(!strcmp(name,"isLayoutRtl")) RETI((flags&3)==1);
-  if(!strcmp(name,"isMarginRelative")) RETI(margin_relative(vm,self));
-  if(!strcmp(name,"resolveLayoutDirection") && margin_relative(vm,self)) margin_resolve_pending(vm,self);
+  if(dvm_streq(name,"getLayoutDirection")) RETI(flags&3);
+  if(dvm_streq(name,"isLayoutRtl")) RETI((flags&3)==1);
+  if(dvm_streq(name,"isMarginRelative")) RETI(margin_relative(vm,self));
+  if(dvm_streq(name,"resolveLayoutDirection") && margin_relative(vm,self)) margin_resolve_pending(vm,self);
   RETV();
 }
 
@@ -66295,26 +67290,26 @@ static bool insets_animation_value(struct dvm *vm, dvm_ref self,
                                    union dvm_value *out)
 {
   const char *name=builtin_name(), *field="fraction", *type="F";
-  if (!strcmp(name,"getTypeMask")) {
+  if (dvm_streq(name,"getTypeMask")) {
     field="typeMask";
     type="I";
   }
-  else if (!strcmp(name,"getInterpolator")) {
+  else if (dvm_streq(name,"getInterpolator")) {
     field="interpolator";
     type="Landroid/view/animation/Interpolator;";
   }
-  else if (!strcmp(name,"getDurationMillis")) {
+  else if (dvm_streq(name,"getDurationMillis")) {
     field="duration";
     type="J";
   }
-  else if (!strcmp(name,"setAlpha") || !strcmp(name,"getAlpha")) field="alpha";
+  else if (dvm_streq(name,"setAlpha") || dvm_streq(name,"getAlpha")) field="alpha";
   if (nargs) {
     (void)(dvm_set_field)(vm,self,field,type,ARG(0));
     RETV();
   }
   union dvm_value value= {0};
   (void)(dvm_get_field)(vm,self,field,type,&value);
-  if (!strcmp(name,"getInterpolatedFraction")) {
+  if (dvm_streq(name,"getInterpolatedFraction")) {
     union dvm_value interpolator= {0};
     (void)(dvm_get_field)(vm,self,"interpolator","Landroid/view/animation/Interpolator;",&interpolator);
     if (interpolator.l) {
@@ -66362,8 +67357,8 @@ static bool insets_bounds_value(struct dvm *vm, dvm_ref self,
   (void)(dvm_get_field)(vm,self,"lower","Landroid/graphics/Insets;",&lower);
   (void)(dvm_get_field)(vm,self,"upper","Landroid/graphics/Insets;",&upper);
   const char *name=builtin_name();
-  if (!strcmp(name,"getLowerBound")) RETL(lower.l);
-  if (!strcmp(name,"getUpperBound")) RETL(upper.l);
+  if (dvm_streq(name,"getLowerBound")) RETL(lower.l);
+  if (dvm_streq(name,"getUpperBound")) RETL(upper.l);
   if (!lower.l || !upper.l || !ARG(0).l) {
     dvm__throw(vm,"java/lang/NullPointerException","null Bounds inset");
     return false;
@@ -66460,12 +67455,12 @@ static bool view_dispatch_insets_animation(struct dvm *vm, dvm_ref self,
 {
   const char *name=builtin_name(),*sig=builtin_sig(),*callback_name;
   int result_index=-1;
-  if (!strcmp(name,"dispatchWindowInsetsAnimationPrepare")) callback_name="onPrepare";
-  else if (!strcmp(name,"dispatchWindowInsetsAnimationStart")) {
+  if (dvm_streq(name,"dispatchWindowInsetsAnimationPrepare")) callback_name="onPrepare";
+  else if (dvm_streq(name,"dispatchWindowInsetsAnimationStart")) {
     callback_name="onStart";
     result_index=1;
   }
-  else if (!strcmp(name,"dispatchWindowInsetsAnimationProgress")) {
+  else if (dvm_streq(name,"dispatchWindowInsetsAnimationProgress")) {
     callback_name="onProgress";
     result_index=0;
   }
@@ -66564,6 +67559,8 @@ static const struct rt_method rt_window_insets[] = {
   M("getMandatorySystemGestureInsets", "()Landroid/graphics/Insets;",
   window_insets_zero),
   M("getDisplayCutout", "()Landroid/view/DisplayCutout;", ret_null),
+  /* A rectangular panel. */
+  M("isRound", "()Z", ret_false),
   /* The bars do not exist, so nothing they would cover is visible. */
   M("isVisible", "(I)Z", ret_false),
   M("isConsumed", "()Z", window_insets_consumed),
@@ -66854,7 +67851,7 @@ static bool vg_drawing_order_enabled(struct dvm *vm, dvm_ref self,
                                      union dvm_value *out)
 {
   (void)nargs;
-  if (!strcmp(builtin_name(), "setChildrenDrawingOrderEnabled")) {
+  if (builtin_is("setChildrenDrawingOrderEnabled")) {
     union dvm_value enabled = { .i = ARG(0).i != 0 };
     (void)(dvm_set_field)(vm, self, "childrenDrawingOrderEnabled", "Z", enabled);
     RETV();
@@ -67005,13 +68002,13 @@ static bool view_animator_property(struct dvm *vm,dvm_ref self,const union dvm_v
 {
   const char *name=builtin_name();
   int32_t which=rt_get_int(vm,self,"whichChild");
-  if(!strcmp(name,"getDisplayedChild")) RETI(which);
-  if(!strcmp(name,"getCurrentView")) {
+  if(dvm_streq(name,"getDisplayedChild")) RETI(which);
+  if(dvm_streq(name,"getCurrentView")) {
     union dvm_value at= {.i=which};
     return vg_child_at(vm,self,&at,1,out);
   }
-  if(!strcmp(name,"showNext") || !strcmp(name,"showPrevious")) {
-    union dvm_value next= {.i=which+(!strcmp(name,"showNext") ? 1 : -1)};
+  if(dvm_streq(name,"showNext") || dvm_streq(name,"showPrevious")) {
+    union dvm_value next= {.i=which+(dvm_streq(name,"showNext") ? 1 : -1)};
     return am_vcall(vm,self,"setDisplayedChild","(I)V",&next,1,out);
   }
   if(strstr(name,"AnimateFirstView")) {
@@ -67048,13 +68045,13 @@ static bool view_animator_remove(struct dvm *vm,dvm_ref self,const union dvm_val
   const char *name=builtin_name();
   int32_t index=-1,removed=1;
   struct rt_list *kids=list_of(vm,view_children(vm,self,false));
-  if(!strcmp(name,"removeAllViews")) {
+  if(dvm_streq(name,"removeAllViews")) {
     if(!vg_remove_all(vm,self,args,nargs,out)) return false;
     rt_set_int(vm,self,"whichChild",0);
     rt_set_int(vm,self,"firstDisplay",1);
     RETV();
   }
-  if(!strcmp(name,"removeView") || !strcmp(name,"removeViewInLayout")) {
+  if(dvm_streq(name,"removeView") || dvm_streq(name,"removeViewInLayout")) {
     for(uint32_t i=0; kids && i<kids->size; ++i) if(kids->items[i]==ARG(0).l) {
         index=(int32_t)i;
         break;
@@ -67110,7 +68107,7 @@ static const struct rt_method rt_view_animator[]= {
 static bool view_window_visibility(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)nargs;
-  if(!strcmp(builtin_name(),"getWindowVisibility")) {
+  if(builtin_is("getWindowVisibility")) {
     union dvm_value attached= {0};
     (void)(dvm_get_field)(vm,self,"attachedToWindow","Z",&attached);
     RETI(attached.i ? rt_get_int(vm,self,"windowVisibility") : 8);
@@ -67155,27 +68152,27 @@ static bool flipper_property(struct dvm *vm,dvm_ref self,const union dvm_value *
 {
   (void)nargs;
   const char *name=builtin_name();
-  if(!strcmp(name,"setFlipInterval")) {
+  if(dvm_streq(name,"setFlipInterval")) {
     rt_set_int(vm,self,"flipInterval",ARG(0).i);
     RETV();
   }
-  if(!strcmp(name,"getFlipInterval")) RETI(rt_get_int(vm,self,"flipInterval"));
-  if(!strcmp(name,"setAutoStart")) {
+  if(dvm_streq(name,"getFlipInterval")) RETI(rt_get_int(vm,self,"flipInterval"));
+  if(dvm_streq(name,"setAutoStart")) {
     rt_set_int(vm,self,"flipAutoStart",ARG(0).i);
     RETV();
   }
-  if(!strcmp(name,"isAutoStart")) RETI(rt_get_int(vm,self,"flipAutoStart"));
-  if(!strcmp(name,"isFlipping")) RETI(rt_get_int(vm,self,"flipStarted"));
-  if(!strcmp(name,"onAttachedToWindow")) {
+  if(dvm_streq(name,"isAutoStart")) RETI(rt_get_int(vm,self,"flipAutoStart"));
+  if(dvm_streq(name,"isFlipping")) RETI(rt_get_int(vm,self,"flipStarted"));
+  if(dvm_streq(name,"onAttachedToWindow")) {
     if(!rt_get_int(vm,self,"flipAutoStart")) RETV();
     return am_vcall(vm,self,"startFlipping","()V",NULL,0,out);
   }
-  if(!strcmp(name,"onWindowVisibilityChanged")) {
+  if(dvm_streq(name,"onWindowVisibilityChanged")) {
     rt_set_int(vm,self,"flipVisible",ARG(0).i==0);
     return flipper_update(vm,self,false,out);
   }
-  if(!strcmp(name,"onDetachedFromWindow")) rt_set_int(vm,self,"flipVisible",0);
-  else rt_set_int(vm,self,"flipStarted",!strcmp(name,"startFlipping"));
+  if(dvm_streq(name,"onDetachedFromWindow")) rt_set_int(vm,self,"flipVisible",0);
+  else rt_set_int(vm,self,"flipStarted",dvm_streq(name,"startFlipping"));
   return flipper_update(vm,self,true,out);
 }
 static bool flipper_run(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
@@ -67619,10 +68616,10 @@ static bool overlay_edit(struct dvm *vm, dvm_ref self, const union dvm_value *ar
   (void)out;
   dvm_ref items = overlay_items(vm, self);
   const char *n = builtin_name();
-  const bool clear = !strcmp(n, "clear");
+  const bool clear = dvm_streq(n,"clear");
   struct dvm_method *m = items ? dvm_find_method(vm, dvm_object_class(vm, items),
-                         clear ? "clear" : !strcmp(n, "add") ? "add" : "remove",
-                         clear ? "()V" : !strcmp(n, "add") ? "(Ljava/lang/Object;)Z"
+                         clear ? "clear" : dvm_streq(n,"add") ? "add" : "remove",
+                         clear ? "()V" : dvm_streq(n,"add") ? "(Ljava/lang/Object;)Z"
                          : "(Ljava/lang/Object;)Z") : NULL;
   union dvm_value ignored = { 0 };
   if (m && (!nargs || ARG(0).l || clear) &&
@@ -67688,7 +68685,7 @@ static bool view_verify_drawable(struct dvm *vm,dvm_ref self,const union dvm_val
 static bool view_drawable_callback(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   const char *name=builtin_name();
-  bool remove=!strcmp(name,"unscheduleDrawable");
+  bool remove=dvm_streq(name,"unscheduleDrawable");
   union dvm_value handler= {0};
   (dvm_get_field)(vm,self,"windowHandler","Landroid/os/Handler;",&handler);
   if(remove && nargs==1) {
@@ -67698,7 +68695,7 @@ static bool view_drawable_callback(struct dvm *vm,dvm_ref self,const union dvm_v
   union dvm_value verified= {0};
   if(!am_vcall(vm,self,"verifyDrawable","(Landroid/graphics/drawable/Drawable;)Z",args,1,&verified)) return false;
   if(!verified.i) RETV();
-  if(!strcmp(name,"invalidateDrawable")) {
+  if(dvm_streq(name,"invalidateDrawable")) {
     union dvm_value bounds= {0},rect[4]= {{0}};
     if(!am_vcall(vm,ARG(0).l,"getDirtyBounds","()Landroid/graphics/Rect;",NULL,0,&bounds)) return false;
     const char *edges[]= {"left","top","right","bottom"};
@@ -68129,7 +69126,7 @@ static const struct rt_field rt_linear_layout_params_fields[] = {
 static bool margin_set_margins(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)nargs;
-  bool relative=!strcmp(builtin_name(),"setMarginsRelative");
+  bool relative=builtin_is("setMarginsRelative");
   const char *fields[]= {relative ? "marginStart" : "leftMargin","topMargin",relative ? "marginEnd" : "rightMargin","bottomMargin"};
   for(int i=0; i<4; ++i) margin_put(vm,self,fields[i],ARG(i).i);
   int flags=margin_value(vm,self,"marginFlags");
@@ -68142,7 +69139,7 @@ static bool margin_get_relative(struct dvm *vm,dvm_ref self,const union dvm_valu
 {
   (void)args;
   (void)nargs;
-  bool end=!strcmp(builtin_name(),"getMarginEnd");
+  bool end=builtin_is("getMarginEnd");
   int value=margin_value(vm,self,end ? "marginEnd" : "marginStart");
   if(value!=INT32_MIN) RETI(value);
   margin_resolve_pending(vm,self);
@@ -68152,7 +69149,7 @@ static bool margin_get_relative(struct dvm *vm,dvm_ref self,const union dvm_valu
 static bool margin_set_relative(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)nargs;
-  margin_put(vm,self,!strcmp(builtin_name(),"setMarginEnd") ? "marginEnd" : "marginStart",ARG(0).i);
+  margin_put(vm,self,builtin_is("setMarginEnd") ? "marginEnd" : "marginStart",ARG(0).i);
   margin_put(vm,self,"marginFlags",margin_value(vm,self,"marginFlags")|MARGIN_PENDING);
   RETV();
 }
@@ -68495,7 +69492,7 @@ static bool texture_view_transform(struct dvm *vm,dvm_ref self,const union dvm_v
                                    int nargs,union dvm_value *out)
 {
   (void)nargs;
-  const bool set=!strcmp(builtin_name(),"setTransform");
+  const bool set=builtin_is("setTransform");
   union dvm_value stored={0},ignored={0};
   (dvm_get_field)(vm,self,"textureTransform","Landroid/graphics/Matrix;",&stored);
   dvm_ref matrix=set ? stored.l : ARG(0).l;
@@ -68814,7 +69811,7 @@ static bool typed_array_color(struct dvm *vm,dvm_ref self,
   int32_t value=0;
   const char *text=NULL;
   int kind=typed_array_style_value(vm,self,ARG(0).i,&value,&text);
-  bool list=!strcmp(builtin_name(),"getColorStateList");
+  bool list=builtin_is("getColorStateList");
   if (!kind || (kind==1 && !value)) {
     if(list) RETL(0);
     RETI(nargs>1 ? ARG(1).i : 0);
@@ -68898,7 +69895,7 @@ static bool typed_array_default_int(struct dvm *vm, dvm_ref self,
   if (!typed_array_number_value(vm,self,ARG(0).i,&kind,&value,&text)) return false;
   if (!kind) RETI(nargs>1 ? ARG(1).i : 0);
   if (kind>=0x10 && kind<=0x1f) RETI(value);
-  if (!strcmp(builtin_name(),"getInteger")) {
+  if (builtin_is("getInteger")) {
     dvm__throw(vm,"java/lang/UnsupportedOperationException","attribute at index %d is not an integer (type=0x%x)",ARG(0).i,kind);
     return false;
   }
@@ -69372,8 +70369,8 @@ static bool drawable_notify_callback(struct dvm *vm,dvm_ref self,
                                      const union dvm_value *args,int nargs,union dvm_value *out)
 {
   const char *name=builtin_name();
-  bool invalidate=!strcmp(name,"invalidateSelf");
-  bool schedule=!strcmp(name,"scheduleSelf");
+  bool invalidate=dvm_streq(name,"invalidateSelf");
+  bool schedule=dvm_streq(name,"scheduleSelf");
   union dvm_value callback= {0};
   if(!am_vcall(vm,self,"getCallback","()Landroid/graphics/drawable/Drawable$Callback;",NULL,0,&callback)) return false;
   if(!callback.l) RETV();
@@ -70049,10 +71046,10 @@ static bool scroller_get(struct dvm *vm, dvm_ref self, const union dvm_value *ar
   (void)args;
   (void)nargs;
   const char *n = builtin_name();
-  const char *f = !strcmp(n, "getCurrX") ? "currX" : !strcmp(n, "getCurrY") ? "currY"
-                  : !strcmp(n, "getFinalX") ? "finalX" : !strcmp(n, "getFinalY") ? "finalY"
-                  : !strcmp(n, "getStartX") ? "startX" : !strcmp(n, "getStartY") ? "startY"
-                  : !strcmp(n, "getDuration") ? "duration" : "finished";
+  const char *f = dvm_streq(n,"getCurrX") ? "currX" : dvm_streq(n,"getCurrY") ? "currY"
+                  : dvm_streq(n,"getFinalX") ? "finalX" : dvm_streq(n,"getFinalY") ? "finalY"
+                  : dvm_streq(n,"getStartX") ? "startX" : dvm_streq(n,"getStartY") ? "startY"
+                  : dvm_streq(n,"getDuration") ? "duration" : "finished";
   RETI(rt_get_int(vm, self, f));
 }
 
@@ -70061,15 +71058,15 @@ static bool scroller_finish(struct dvm *vm, dvm_ref self, const union dvm_value 
 {
   (void)out;
   const char *n = builtin_name();
-  if (!strcmp(n, "abortAnimation")) {
+  if (dvm_streq(n,"abortAnimation")) {
     rt_set_int(vm, self, "currX", rt_get_int(vm, self, "finalX"));
     rt_set_int(vm, self, "currY", rt_get_int(vm, self, "finalY"));
     rt_set_int(vm, self, "finished", 1);
-  } else if (!strcmp(n, "forceFinished")) {
+  } else if (dvm_streq(n,"forceFinished")) {
     rt_set_int(vm, self, "finished", nargs && ARG(0).i);
-  } else if (!strcmp(n, "setFinalX")) {
+  } else if (dvm_streq(n,"setFinalX")) {
     rt_set_int(vm, self, "finalX", ARG(0).i);
-  } else if (!strcmp(n, "setFinalY")) {
+  } else if (dvm_streq(n,"setFinalY")) {
     rt_set_int(vm, self, "finalY", ARG(0).i);
   }
   RETV();
@@ -70113,7 +71110,7 @@ static bool color_drawable_init(struct dvm *vm, dvm_ref self,
                                 const union dvm_value *args, int nargs,
                                 union dvm_value *out)
 {
-  if (!strcmp(builtin_name(),"<init>")) {
+  if (builtin_is("<init>")) {
     union dvm_value ignored= {0};
     if (!drawable_init(vm,self,NULL,0,&ignored)) return false;
   }
@@ -70144,7 +71141,7 @@ static bool color_drawable_alpha(struct dvm *vm,dvm_ref self,const union dvm_val
   (void)nargs;
   union dvm_value color= {0};
   (void)(dvm_get_field)(vm,self,"color","I",&color);
-  if (!strcmp(builtin_name(),"getAlpha")) RETI((uint32_t)color.i>>24);
+  if (builtin_is("getAlpha")) RETI((uint32_t)color.i>>24);
   union dvm_value base= {0};
   (void)(dvm_get_field)(vm,self,"baseColor","I",&base);
   uint32_t alpha=(uint32_t)ARG(0).i;
@@ -70302,9 +71299,9 @@ static bool wrapper_get_int(struct dvm *vm,dvm_ref self,const union dvm_value *a
 static bool drawable_child_callback(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   const char *name=builtin_name();
-  if(!strcmp(name,"invalidateDrawable"))
+  if(dvm_streq(name,"invalidateDrawable"))
     return am_vcall(vm,self,"invalidateSelf","()V",NULL,0,out);
-  if(!strcmp(name,"scheduleDrawable"))
+  if(dvm_streq(name,"scheduleDrawable"))
     return am_vcall(vm,self,"scheduleSelf","(Ljava/lang/Runnable;J)V",args+1,nargs-1,out);
   return am_vcall(vm,self,"unscheduleSelf","(Ljava/lang/Runnable;)V",args+1,nargs-1,out);
 }
@@ -70696,18 +71693,18 @@ static bool anim_drawable_playback(struct dvm *vm, dvm_ref self, const union dvm
   const struct rt_list *entries = drawable_entries(vm, self, NULL);
   const int count = entries ? (int)entries->size : 0;
   union dvm_value callback = {.l = self}, ignored = {0};
-  if (!strcmp(name, "start")) {
+  if (dvm_streq(name,"start")) {
     rt_set_int(vm, self, "animating", 1);
     if (running) RETV();
     return anim_drawable_frame(vm, self, 0, false, !once || count > 1, out);
   }
-  if (!strcmp(name, "stop")) {
+  if (dvm_streq(name,"stop")) {
     rt_set_int(vm, self, "animating", 0);
     if (!running) RETV();
     rt_set_int(vm, self, "animationFrame", 0);
     return am_vcall(vm, self, "unscheduleSelf", "(Ljava/lang/Runnable;)V", &callback, 1, out);
   }
-  if (!strcmp(name, "setVisible")) {
+  if (dvm_streq(name,"setVisible")) {
     if (!dc_visible(vm, self, args, nargs, out)) return false;
     if (!ARG(0).i)
       return am_vcall(vm, self, "unscheduleSelf", "(Ljava/lang/Runnable;)V", &callback, 1, &ignored);
@@ -70726,21 +71723,21 @@ static bool anim_drawable_query(struct dvm *vm, dvm_ref self, const union dvm_va
 {
   (void)nargs;
   const char *name = builtin_name();
-  if (!strcmp(name, "isRunning")) RETI(rt_get_int(vm, self, "running"));
-  if (!strcmp(name, "isOneShot")) RETI(rt_get_int(vm, self, "oneShot"));
-  if (!strcmp(name, "setOneShot")) {
+  if (dvm_streq(name,"isRunning")) RETI(rt_get_int(vm, self, "running"));
+  if (dvm_streq(name,"isOneShot")) RETI(rt_get_int(vm, self, "oneShot"));
+  if (dvm_streq(name,"setOneShot")) {
     rt_set_int(vm, self, "oneShot", ARG(0).i != 0);
     RETV();
   }
   struct rt_list *entries = drawable_entries(vm, self, NULL);
-  if (!strcmp(name, "getNumberOfFrames")) RETI(entries ? (int32_t)entries->size : 0);
+  if (dvm_streq(name,"getNumberOfFrames")) RETI(entries ? (int32_t)entries->size : 0);
   const int32_t index = ARG(0).i;
   if (!entries || index < 0 || (uint32_t)index >= entries->size) {
     dvm__throw(vm, "java/lang/ArrayIndexOutOfBoundsException", "animation frame %d", index);
     return false;
   }
   const dvm_ref *pair = dvm_array_data(vm, entries->items[index]);
-  if (!strcmp(name, "getDuration")) RETI(box_as_int(vm, pair[0]));
+  if (dvm_streq(name,"getDuration")) RETI(box_as_int(vm, pair[0]));
   RETL(pair[1]);
 }
 
@@ -71160,14 +72157,14 @@ static bool progress_bar_value(struct dvm *vm,dvm_ref self,const union dvm_value
   const char *name=builtin_name();
   bool secondary=strstr(name,"Secondary")!=NULL;
   const char *field=secondary ? "secondaryProgress" : "progress";
-  if(!strcmp(name,"getMin")) RETI(rt_get_int(vm,self,"min"));
-  if(!strcmp(name,"getMax")) RETI(rt_get_int(vm,self,"max"));
-  if(!strcmp(name,"isIndeterminate")) RETI(rt_get_int(vm,self,"indeterminate")!=0);
+  if(dvm_streq(name,"getMin")) RETI(rt_get_int(vm,self,"min"));
+  if(dvm_streq(name,"getMax")) RETI(rt_get_int(vm,self,"max"));
+  if(dvm_streq(name,"isIndeterminate")) RETI(rt_get_int(vm,self,"indeterminate")!=0);
   if(!strncmp(name,"get",3))
     RETI(rt_get_int(vm,self,"indeterminate") ? 0 : rt_get_int(vm,self,field));
   int32_t value=nargs ? ARG(0).i : 0;
   int32_t min=rt_get_int(vm,self,"min"),max=rt_get_int(vm,self,"max");
-  bool minimum=!strcmp(name,"setMin"),maximum=!strcmp(name,"setMax");
+  bool minimum=dvm_streq(name,"setMin"),maximum=dvm_streq(name,"setMax");
   if(minimum || maximum) {
     const char *other=minimum ? "maxInitialized" : "minInitialized";
     if(rt_get_int(vm,self,other)) {
@@ -71709,7 +72706,36 @@ static bool usagestats_bucket(struct dvm *vm, dvm_ref self, const union dvm_valu
   (void)nargs;
   RETI(10 /* STANDBY_BUCKET_ACTIVE */);
 }
+/* queryEvents answers a UsageEvents cursor; with no usage recorded it holds
+ * no events, so hasNextEvent() is false and getNextEvent() leaves the Event
+ * untouched and answers false, as the framework does at the end of a stream. */
+static bool usagestats_events(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                              int nargs, union dvm_value *out)
+{
+  (void)self;
+  (void)args;
+  (void)nargs;
+  struct dvm_class *c = dvm__class_by_desc(vm, "Landroid/app/usage/UsageEvents;");
+  RETL(c ? dvm_new_object(vm, c) : 0);
+}
+static const struct rt_method rt_usage_events[] = {
+  M("<init>", "()V", nop_void),
+  M("hasNextEvent", "()Z", dpm_false),
+  M("getNextEvent", "(Landroid/app/usage/UsageEvents$Event;)Z", dpm_false),
+  M("resetToStart", "()V", nop_void),
+  M_END,
+};
+static const struct rt_method rt_usage_event[] = {
+  M("<init>", "()V", nop_void),
+  M("getEventType", "()I", ret_zero),
+  M("getTimeStamp", "()J", ret_zero),
+  M("getPackageName", "()Ljava/lang/String;", ret_null),
+  M("getClassName", "()Ljava/lang/String;", ret_null),
+  M_END,
+};
 static const struct rt_method rt_usage_stats_manager[] = {
+  M("queryEvents", "(JJ)Landroid/app/usage/UsageEvents;", usagestats_events),
+  M("queryEventsForSelf", "(JJ)Landroid/app/usage/UsageEvents;", usagestats_events),
   M("queryUsageStats", "(IJJ)Ljava/util/List;", usagestats_query),
   M("isAppInactive", "(Ljava/lang/String;)Z", dpm_false),
   M("getAppStandbyBucket", "()I", usagestats_bucket),
@@ -71759,13 +72785,13 @@ static bool sm_dynamic_op(struct dvm *vm, dvm_ref self, const union dvm_value *a
   dvm_ref list = sm_dynamic(vm, self);
   union dvm_value r = { 0 };
   if (!list) RETI(0);
-  if (!strcmp(name, "removeAllDynamicShortcuts")) {
+  if (dvm_streq(name,"removeAllDynamicShortcuts")) {
     if (!am_vcall(vm, list, "clear", "()V", NULL, 0, &r)) return false;
     RETV();
   }
-  if (!strcmp(name, "setDynamicShortcuts") && !am_vcall(vm, list, "clear", "()V", NULL, 0, &r))
+  if (dvm_streq(name,"setDynamicShortcuts") && !am_vcall(vm, list, "clear", "()V", NULL, 0, &r))
     return false;
-  if (!strcmp(name, "removeDynamicShortcuts")) {
+  if (dvm_streq(name,"removeDynamicShortcuts")) {
     /* Entries are identified by ShortcutInfo.getId(); drop those listed. */
     union dvm_value n = { 0 };
     if (!am_vcall(vm, list, "size", "()I", NULL, 0, &n)) return false;
@@ -71789,7 +72815,7 @@ static bool sm_get_dynamic(struct dvm *vm, dvm_ref self, const union dvm_value *
                            int nargs, union dvm_value *out)
 {
   (void)args; (void)nargs;
-  if (strcmp(builtin_name(), "getDynamicShortcuts")) RETL(coll_new_list(vm, "Ljava/util/ArrayList;"));
+  if (!builtin_is("getDynamicShortcuts")) RETL(coll_new_list(vm, "Ljava/util/ArrayList;"));
   dvm_ref copy = coll_new_list(vm, "Ljava/util/ArrayList;"), list = sm_dynamic(vm, self);
   union dvm_value r = { .l = list }, ignored = { 0 };
   if (copy && list && !am_vcall(vm, copy, "addAll", "(Ljava/util/Collection;)Z", &r, 1, &ignored))
@@ -74439,7 +75465,7 @@ static bool popup_property(struct dvm *vm, dvm_ref self,
   char field[64];
   snprintf(field, sizeof field, "%s", suffix);
   if (field[0] >= 'A' && field[0] <= 'Z') field[0] += 'a' - 'A';
-  if (!strcmp(name, "getBackground")) snprintf(field, sizeof field, "backgroundDrawable");
+  if (dvm_streq(name,"getBackground")) snprintf(field, sizeof field, "backgroundDrawable");
   const char *type = strstr(sig, "Drawable;") ? "Landroid/graphics/drawable/Drawable;"
                      : strstr(sig, "OnDismissListener;") ? "Landroid/widget/PopupWindow$OnDismissListener;"
                      : strstr(sig, "OnTouchListener;") ? "Landroid/view/View$OnTouchListener;"
@@ -74594,7 +75620,7 @@ static bool popup_show(struct dvm *vm, dvm_ref self,
     return false;
   }
   union dvm_value value = {0};
-  if (!strcmp(builtin_name(), "showAsDropDown")) {
+  if (builtin_is("showAsDropDown")) {
     value.l = ARG(0).l;
     (void)(dvm_set_field)(vm, self, "anchor", "Landroid/view/View;", value);
     popup_position(vm, self, value.l, nargs > 1 ? ARG(1).i : 0,
@@ -75942,7 +76968,7 @@ static bool path_op(struct dvm *vm,dvm_ref self,const union dvm_value *args,int 
   if(!path) return false;
   const char *name=builtin_name(),*sig=builtin_sig();
   bool good=true;
-  if(!strcmp(name,"op")) {
+  if(dvm_streq(name,"op")) {
     dvm_ref operation=args[nargs-1].l;
     if(!operation) {
       dvm__throw(vm,"java/lang/NullPointerException","op");
@@ -75953,12 +76979,12 @@ static bool path_op(struct dvm *vm,dvm_ref self,const union dvm_value *args,int 
     if(!a || !b) return false;
     RETI(luna_path_boolean(path,a,b,path_enum_ordinal(vm,operation)));
   }
-  if(!strcmp(name,"reset") || !strcmp(name,"rewind")) {
-    if(!strcmp(name,"rewind")) luna_path_rewind(path);
+  if(dvm_streq(name,"reset") || dvm_streq(name,"rewind")) {
+    if(dvm_streq(name,"rewind")) luna_path_rewind(path);
     else luna_path_clear(path,false);
     RETV();
   }
-  if(!strcmp(name,"setFillType")) {
+  if(dvm_streq(name,"setFillType")) {
     if(!ARG(0).l) {
       dvm__throw(vm,"java/lang/NullPointerException","fillType");
       return false;
@@ -75966,19 +76992,19 @@ static bool path_op(struct dvm *vm,dvm_ref self,const union dvm_value *args,int 
     path->fill=path_enum_ordinal(vm,ARG(0).l);
     RETV();
   }
-  if(!strcmp(name,"isInverseFillType")) RETI((path->fill&2)!=0);
-  if(!strcmp(name,"toggleInverseFillType")) {
+  if(dvm_streq(name,"isInverseFillType")) RETI((path->fill&2)!=0);
+  if(dvm_streq(name,"toggleInverseFillType")) {
     path->fill^=2;
     RETV();
   }
-  if(!strcmp(name,"getFillType")) {
+  if(dvm_streq(name,"getFillType")) {
     struct dvm_class *cls=dvm_find_class(vm,"android/graphics/Path$FillType");
     const char *names[]= {"WINDING","EVEN_ODD","INVERSE_WINDING","INVERSE_EVEN_ODD"};
     union dvm_value value= {0};
     (void)dvm_get_static(vm,cls,names[path->fill&3],"Landroid/graphics/Path$FillType;",&value);
     RETL(value.l);
   }
-  if(!strcmp(name,"computeBounds")) {
+  if(dvm_streq(name,"computeBounds")) {
     if(!ARG(0).l) {
       dvm__throw(vm,"java/lang/NullPointerException","bounds");
       return false;
@@ -75991,14 +77017,14 @@ static bool path_op(struct dvm *vm,dvm_ref self,const union dvm_value *args,int 
     });
     RETV();
   }
-  if(!strcmp(name,"<init>") || !strcmp(name,"set") || !strcmp(name,"addPath")) {
+  if(dvm_streq(name,"<init>") || dvm_streq(name,"set") || dvm_streq(name,"addPath")) {
     if(!nargs) {
       luna_path_clear(path,true);
       RETV();
     }
     luna_path *source=path_of(vm,ARG(0).l);
     if(!source) return false;
-    if(strcmp(name,"addPath")) {
+    if(!dvm_streq(name,"addPath")) {
       if(source==path) RETV();
       luna_path_clear(path,true);
       path->fill=source->fill;
@@ -76015,10 +77041,10 @@ static bool path_op(struct dvm *vm,dvm_ref self,const union dvm_value *args,int 
       if(!matrix) return false;
     }
     good=luna_path_append(path,source,matrix);
-  } else if(!strcmp(name,"offset") || !strcmp(name,"transform")) {
+  } else if(dvm_streq(name,"offset") || dvm_streq(name,"transform")) {
     float shift[9]= {1,0,0,0,1,0,0,0,1};
     const float *matrix;
-    bool offset=!strcmp(name,"offset");
+    bool offset=dvm_streq(name,"offset");
     int dest_index=offset ? 2 : 1;
     if(offset) {
       shift[2]=ARG(0).f;
@@ -76040,9 +77066,9 @@ static bool path_op(struct dvm *vm,dvm_ref self,const union dvm_value *args,int 
       good=luna_path_append(dest,path,matrix);
     }
     else good=luna_path_transform(path,matrix);
-  } else if(!strcmp(name,"close")) good=luna_path_close(path);
-  else if(strstr(name,"MoveTo") || !strcmp(name,"moveTo") || strstr(name,"LineTo") || !strcmp(name,"lineTo") ||
-          strstr(name,"QuadTo") || !strcmp(name,"quadTo") || strstr(name,"CubicTo") || !strcmp(name,"cubicTo")) {
+  } else if(dvm_streq(name,"close")) good=luna_path_close(path);
+  else if(strstr(name,"MoveTo") || dvm_streq(name,"moveTo") || strstr(name,"LineTo") || dvm_streq(name,"lineTo") ||
+          strstr(name,"QuadTo") || dvm_streq(name,"quadTo") || strstr(name,"CubicTo") || dvm_streq(name,"cubicTo")) {
     float q[6]= {0},x=0,y=0;
     if(path->last) {
       float *last=path->last->pts+2*(path->after_close ? 0 : path->last->npts-1);
@@ -76056,7 +77082,7 @@ static bool path_op(struct dvm *vm,dvm_ref self,const union dvm_value *args,int 
     else good=luna_path_cubic(path,q);
   } else {
     float rect[4]= {0};
-    bool circle=!strcmp(name,"addCircle");
+    bool circle=dvm_streq(name,"addCircle");
     int index;
     if(circle) {
       if(ARG(2).f<=0) RETV();
@@ -76082,8 +77108,8 @@ static bool path_op(struct dvm *vm,dvm_ref self,const union dvm_value *args,int 
       index=4;
     }
     if(!(rect[0]<rect[2] && rect[1]<rect[3])) RETV();
-    if(!strcmp(name,"arcTo") || !strcmp(name,"addArc"))
-      good=luna_path_arc(path,rect,args[index].f,args[index+1].f,!strcmp(name,"addArc") || (nargs>index+2 && args[index+2].i));
+    if(dvm_streq(name,"arcTo") || dvm_streq(name,"addArc"))
+      good=luna_path_arc(path,rect,args[index].f,args[index+1].f,dvm_streq(name,"addArc") || (nargs>index+2 && args[index+2].i));
     else {
       if(!args[nargs-1].l) {
         dvm__throw(vm,"java/lang/NullPointerException","direction");
@@ -76091,8 +77117,8 @@ static bool path_op(struct dvm *vm,dvm_ref self,const union dvm_value *args,int 
       }
       int direction=path_enum_ordinal(vm,args[nargs-1].l);
       float sweep=direction ? -360 : 360;
-      if(circle || !strcmp(name,"addOval")) good=luna_path_arc(path,rect,0,sweep,true) && luna_path_close(path);
-      else if(!strcmp(name,"addRect")) {
+      if(circle || dvm_streq(name,"addOval")) good=luna_path_arc(path,rect,0,sweep,true) && luna_path_close(path);
+      else if(dvm_streq(name,"addRect")) {
         good=luna_path_move(path,rect[0],rect[1]);
         float points[3][2]= {{direction ? rect[0] : rect[2],direction ? rect[3] : rect[1]},
           {rect[2],rect[3]},{direction ? rect[2] : rect[0],direction ? rect[1] : rect[3]}
@@ -76187,20 +77213,20 @@ static bool path_measure_method(struct dvm *vm,dvm_ref self,const union dvm_valu
   luna_path_measure *measure=path_measure_of(vm,self);
   if(!measure) return false;
   const char *name=builtin_name();
-  if(!strcmp(name,"<init>") || !strcmp(name,"setPath")) {
+  if(dvm_streq(name,"<init>") || dvm_streq(name,"setPath")) {
     luna_path *path=nargs && ARG(0).l ? path_of(vm,ARG(0).l) : NULL;
     if(nargs && ARG(0).l && !path) return false;
     if(!luna_path_measure_set(measure,path,nargs>1 && ARG(1).i)) goto oom;
     RETV();
   }
-  if(!strcmp(name,"getLength")) RETF(luna_path_measure_length(measure));
-  if(!strcmp(name,"isClosed")) RETI(luna_path_measure_closed(measure));
-  if(!strcmp(name,"nextContour")) {
+  if(dvm_streq(name,"getLength")) RETF(luna_path_measure_length(measure));
+  if(dvm_streq(name,"isClosed")) RETI(luna_path_measure_closed(measure));
+  if(dvm_streq(name,"nextContour")) {
     int result=luna_path_measure_next(measure);
     if(result<0) goto oom;
     RETI(result);
   }
-  if(!strcmp(name,"getPosTan")) {
+  if(dvm_streq(name,"getPosTan")) {
     for(int i=1; i<3; ++i) if(ARG(i).l && dvm_array_length(vm,ARG(i).l)<2) {
         dvm__throw(vm,"java/lang/ArrayIndexOutOfBoundsException","PathMeasure output needs two floats");
         return false;
@@ -76212,7 +77238,7 @@ static bool path_measure_method(struct dvm *vm,dvm_ref self,const union dvm_valu
     if(ARG(2).l) memcpy(dvm_array_data(vm,ARG(2).l),tangent,sizeof tangent);
     RETI(1);
   }
-  if(!strcmp(name,"getMatrix")) {
+  if(dvm_streq(name,"getMatrix")) {
     if(!ARG(1).l) {
       dvm__throw(vm,"java/lang/NullPointerException","matrix");
       return false;
@@ -76234,7 +77260,7 @@ static bool path_measure_method(struct dvm *vm,dvm_ref self,const union dvm_valu
     }
     RETI(1);
   }
-  if(!strcmp(name,"getSegment")) {
+  if(dvm_streq(name,"getSegment")) {
     float start=ARG(0).f,stop=ARG(1).f,length=luna_path_measure_length(measure);
     if(start<0) start=0;
     if(stop>length) stop=length;
@@ -77509,8 +78535,34 @@ static bool context_wrapper_resolver(struct dvm *vm,dvm_ref self,const union dvm
   }
   return am_vcall(vm,base.l,"getContentResolver","()Landroid/content/ContentResolver;",args,nargs,out);
 }
+/* ContextImpl.createAppContext(ActivityThread, LoadedApk): the context an
+ * application's own code is given, a fresh ContextImpl bound to the process's
+ * thread and package.  Code that runs before Application.onCreate() (a
+ * protector's start-up among it) builds it by reflection on the hidden API. */
+static bool context_impl_create_app(struct dvm *vm, dvm_ref self,
+                                    const union dvm_value *args, int nargs,
+                                    union dvm_value *out)
+{
+  (void)self;
+  if (nargs < 2 || !ARG(1).l) {
+    dvm__throw(vm, "java/lang/IllegalArgumentException", "packageInfo");
+    return false;
+  }
+  struct dvm_class *c = dvm__class_by_desc(vm, "Landroid/app/ContextImpl;");
+  dvm_ref context = c ? dvm_new_object(vm, c) : 0;
+  if (!context) return false;
+  union dvm_value thread = { .l = ARG(0).l }, info = { .l = ARG(1).l };
+  (void)(dvm_set_field)(vm, context, "mMainThread", "Landroid/app/ActivityThread;", thread);
+  (void)(dvm_set_field)(vm, context, "mPackageInfo", "Landroid/app/LoadedApk;", info);
+  RETL(context);
+}
 static const struct rt_method rt_context_impl[] = {
-  M("getContentResolver","()Landroid/content/ContentResolver;",context_impl_resolver),M_END,
+  M("getContentResolver","()Landroid/content/ContentResolver;",context_impl_resolver),
+  SM("createAppContext", "(Landroid/app/ActivityThread;Landroid/app/LoadedApk;)Landroid/app/ContextImpl;",
+  context_impl_create_app),
+  SM("createAppContext", "(Landroid/app/ActivityThread;Landroid/app/LoadedApk;Ljava/lang/String;)Landroid/app/ContextImpl;",
+  context_impl_create_app),
+  M_END,
 };
 static const struct rt_method rt_context_wrapper[] = {
   M("getContentResolver","()Landroid/content/ContentResolver;",context_wrapper_resolver),
@@ -77799,7 +78851,7 @@ static bool orientation_enable(struct dvm *vm,dvm_ref self,const union dvm_value
   (void)args;
   (void)nargs;
   union dvm_value sensor= {0},enabled= {0},manager= {0},a[3]= {{0}},r= {0};
-  bool enable=!strcmp(builtin_name(),"enable");
+  bool enable=builtin_is("enable");
   (dvm_get_field)(vm,self,"sensor","Landroid/hardware/Sensor;",&sensor);
   (dvm_get_field)(vm,self,"enabled","Z",&enabled);
   if(!sensor.l || (enabled.i!=0)==enable)RETV();
@@ -78502,10 +79554,10 @@ static bool paint_font_metrics(struct dvm *vm, dvm_ref self,
     return false;
   }
   const char *name = builtin_name();
-  if (!strcmp(name, "ascent")) RETF(fm.ascent);
-  if (!strcmp(name, "descent")) RETF(fm.descent);
-  if (!strcmp(name, "getFontSpacing")) RETF(fm.descent - fm.ascent + fm.leading);
-  bool integer = !strcmp(name, "getFontMetricsInt");
+  if (dvm_streq(name,"ascent")) RETF(fm.ascent);
+  if (dvm_streq(name,"descent")) RETF(fm.descent);
+  if (dvm_streq(name,"getFontSpacing")) RETF(fm.descent - fm.ascent + fm.leading);
+  bool integer = dvm_streq(name,"getFontMetricsInt");
   const char *type = integer ? "Landroid/graphics/Paint$FontMetricsInt;"
                      : "Landroid/graphics/Paint$FontMetrics;";
   dvm_ref result = nargs ? ARG(0).l : dvm_new_object(vm, dvm__class_by_desc(vm, type));
@@ -78561,11 +79613,11 @@ static bool color_filter_get(struct dvm *vm,dvm_ref self,const union dvm_value *
   (void)nargs;
   union dvm_value v= {0};
   const char *name=builtin_name();
-  if(!strcmp(name,"getColor")) {
+  if(dvm_streq(name,"getColor")) {
     (dvm_get_field)(vm,self,"color","I",&v);
     RETI(v.i);
   }
-  bool blend=!strcmp(name,"getMode") && !strcmp(dvm_class_name(dvm_object_class(vm,self)),"android/graphics/BlendModeColorFilter");
+  bool blend=dvm_streq(name,"getMode") && !strcmp(dvm_class_name(dvm_object_class(vm,self)),"android/graphics/BlendModeColorFilter");
   (dvm_get_field)(vm,self,blend ? "blendMode" : "mode",blend ? "Landroid/graphics/BlendMode;" : "Landroid/graphics/PorterDuff$Mode;",&v);
   RETL(v.l);
 }
@@ -78664,7 +79716,7 @@ static bool color_filter_identity(struct dvm *vm,dvm_ref self,const union dvm_va
   (void)nargs;
   struct color_filter_state a,b;
   if(!color_filter_prepare(vm,self,&a))return false;
-  if(!strcmp(builtin_name(),"hashCode"))RETI((int32_t)(a.color*31u+(unsigned)a.mode));
+  if(builtin_is("hashCode"))RETI((int32_t)(a.color*31u+(unsigned)a.mode));
   if(!ARG(0).l || dvm_object_class(vm,self)!=dvm_object_class(vm,ARG(0).l))RETI(0);
   if(!color_filter_prepare(vm,ARG(0).l,&b))return false;
   RETI(a.color==b.color && a.mode==b.mode);
@@ -79618,7 +80670,7 @@ struct choreographer_state {
   dvm_ref owner,looper,dispatcher;
   struct choreographer_record *queues[5];
   uint64_t scheduled_due;
-  int64_t interval,frame_time,last_frame;
+  int64_t interval,frame_time;
   bool scheduled,in_frame,callbacks_running;
 };
 static _Thread_local int64_t choreographer_animation_frame,choreographer_animation_last;
@@ -79676,6 +80728,7 @@ static struct choreographer_state *choreographer_state(struct dvm *vm,dvm_ref se
   (dvm_set_field)(vm,s->dispatcher,"owner","Landroid/view/Choreographer;",(union dvm_value) {
     .l=self
   });
+  (dvm_set_field)(vm,self,"mLastFrameTimeNanos","J",(union dvm_value){.j=INT64_MIN});
   (dvm_set_field)(vm,self,"looper","Landroid/os/Looper;",looper);
   (dvm_set_field)(vm,self,"dispatcher","Ljava/lang/Runnable;",(union dvm_value) {
     .l=s->dispatcher
@@ -79838,7 +80891,7 @@ static bool choreographer_frame_run(struct dvm *vm,dvm_ref self,const union dvm_
   JCH_TRACE("frame_run: enter");
   int64_t now=choreographer_now_ns();
   s->frame_time=now-now%s->interval;
-  s->last_frame=s->frame_time;
+  (dvm_set_field)(vm,owner.l,"mLastFrameTimeNanos","J",(union dvm_value){.j=s->frame_time});
   bool old_locked=choreographer_animation_locked;
   int64_t old_time=choreographer_animation_frame;
   choreographer_animation_locked=true;
@@ -79858,7 +80911,7 @@ static bool choreographer_frame_run(struct dvm *vm,dvm_ref self,const union dvm_
       int64_t jitter=choreographer_now_ns()-s->frame_time;
       if(jitter>=2*s->interval) {
         s->frame_time+=((jitter/s->interval)-1)*s->interval;
-        s->last_frame=s->frame_time;
+        (dvm_set_field)(vm,owner.l,"mLastFrameTimeNanos","J",(union dvm_value){.j=s->frame_time});
       }
     }
     s->callbacks_running=true;
@@ -80008,7 +81061,7 @@ static bool ui_traversal_run(struct dvm *vm,dvm_ref self,const union dvm_value *
 }
 static const struct rt_method rt_view_traversal[]= {M("run","()V",ui_traversal_run),M_END};
 
-static const struct rt_field rt_choreographer_fields[]= {{"looper","Landroid/os/Looper;"},{"dispatcher","Ljava/lang/Runnable;"},F_END};
+static const struct rt_field rt_choreographer_fields[]= {{"mLastFrameTimeNanos","J"},{"looper","Landroid/os/Looper;"},{"dispatcher","Ljava/lang/Runnable;"},F_END};
 static const struct rt_field rt_choreographer_frame_fields[]= {{"owner","Landroid/view/Choreographer;"},F_END};
 static const struct rt_method rt_choreographer_frame[]= {M("run","()V",choreographer_frame_run),M_END};
 static const struct rt_method rt_choreographer[]= {
@@ -81051,8 +82104,8 @@ static bool jobinfo_get_long(struct dvm *vm, dvm_ref self, const union dvm_value
                              int nargs, union dvm_value *out)
 {
   const char *name = builtin_name();
-  const char *field = !strcmp(name, "getIntervalMillis") ? "intervalMillis"
-                      : !strcmp(name, "getFlexMillis") ? "flexMillis" : "initialBackoffMillis";
+  const char *field = dvm_streq(name,"getIntervalMillis") ? "intervalMillis"
+                      : dvm_streq(name,"getFlexMillis") ? "flexMillis" : "initialBackoffMillis";
   union dvm_value v = { 0 };
   (void)args;
   (void)nargs;
@@ -81062,7 +82115,7 @@ static bool jobinfo_get_long(struct dvm *vm, dvm_ref self, const union dvm_value
 static bool jobinfo_get_int(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                             int nargs, union dvm_value *out)
 {
-  const char *field = !strcmp(builtin_name(), "getNetworkType") ? "networkType" : "backoffPolicy";
+  const char *field = builtin_is("getNetworkType") ? "networkType" : "backoffPolicy";
   union dvm_value v = { 0 };
   (void)args;
   (void)nargs;
@@ -83477,79 +84530,51 @@ static const struct rt_method rt_point[] = {
 /* android.os.StatFs: free space on a real filesystem.  Titles gate their
  * content download on it, and a zeroed answer reads as "disk full". */
 static const struct rt_field rt_statfs_fields[] = {
-  { "path", "Ljava/lang/String;" }, F_END
+  { "mStat", "Landroid/system/StructStatVfs;" }, F_END
 };
 
-/* The stored path is the name the app used, which is an Android path.  It has
- * to go through the guest namespace before it names a filesystem on this
- * machine, exactly as file_host_path() does for java.io.File: luna_os_statfs() of an
- * unmapped "/storage/emulated/0/..." answers about a directory that does not
- * exist here, and the title reads the resulting zeroes as a full disk. */
-static bool statfs_stat(struct dvm *vm, dvm_ref self, struct luna_os_fs_info *st)
-{
-  union dvm_value v = { 0 };
-  if (!(dvm_get_field)(vm, self, "path", "Ljava/lang/String;", &v) || !v.l)
-    return false;
-  const char *path = dvm_string_utf8(vm, v.l);
-  if (!path || !*path) return false;
-  char host[DVM_PATH_MAX];
-  const char *hp = arm_exec_map_guest_path(path, host, sizeof host);
-  bool ok = hp && luna_os_statfs(hp, st) == 0;
-  if (dvm__env("LUNARIA_TRACE_FS"))
-    fprintf(stderr, "[statfs] %s -> %s: %s avail=%lluMB total=%lluMB\n",
-            path, hp ? hp : "(null)", ok ? "ok" : strerror(errno),
-            ok ? (unsigned long long)((uint64_t)st->f_bavail * st->f_frsize >> 20) : 0ULL,
-            ok ? (unsigned long long)((uint64_t)st->f_blocks * st->f_frsize >> 20) : 0ULL);
-  return ok;
-}
-
+static dvm_ref statvfs_snapshot(struct dvm *vm, const char *path, const char *exception);
 static bool statfs_init(struct dvm *vm, dvm_ref self,
                         const union dvm_value *args, int nargs,
                         union dvm_value *out)
 {
-  (void)out;
-  dvm_ref a = nargs > 0 ? ARG(0).l : 0;
-  const char *p = NULL;
-  if (a)
-    p = object_is_a(vm, a, "Ljava/io/File;") ? file_host_path(vm, a)
-        : dvm_string_utf8(vm, a);
-  union dvm_value v = { .l = dvm_new_string(vm, p && *p ? p : "/") };
-  (void)(dvm_set_field)(vm, self, "path", "Ljava/lang/String;", v);
-  struct luna_os_fs_info st;
-  if (!statfs_stat(vm, self, &st)) {
-    /* Android throws rather than reporting a zero-sized filesystem. */
-    dvm__throw(vm, "java/lang/IllegalArgumentException",
-               "StatFs: %s: %s", p ? p : "(null)", strerror(errno));
+  if (!nargs || !ARG(0).l) {
+    dvm__throw(vm, "java/lang/NullPointerException", "path");
     return false;
   }
-  RETV();
+  const char *path = dvm_string_utf8(vm, ARG(0).l);
+  dvm_ref stat = statvfs_snapshot(vm, path, "java/lang/IllegalArgumentException");
+  if (!stat) return false;
+  return (dvm_set_field)(vm, self, "mStat", "Landroid/system/StructStatVfs;",
+                         (union dvm_value){ .l = stat });
 }
 
-#define STATFS_GET(name, expr, ret)                                          \
-   static bool name(struct dvm *vm, dvm_ref self,                            \
-                    const union dvm_value *args, int nargs,                  \
-                    union dvm_value *out)                                    \
-   {                                                                         \
-      (void)args; (void)nargs;                                               \
-      struct luna_os_fs_info st;                                                     \
-      if (!statfs_stat(vm, self, &st)) ret(0);                               \
-      if (dvm__env("LUNARIA_TRACE_FS"))                                        \
-         fprintf(stderr, "[statfs] %s = %lld\n", #name,                      \
-                 (long long)(expr));                                         \
-      ret(expr);                                                             \
-   }
+#define STATFS_GET(name, field, bytes, ret)                                     \
+  static bool name(struct dvm *vm, dvm_ref self, const union dvm_value *args,   \
+                   int nargs, union dvm_value *out)                             \
+  {                                                                             \
+    (void)args; (void)nargs;                                                    \
+    union dvm_value stat, value, size;                                          \
+    if (!(dvm_get_field)(vm, self, "mStat", "Landroid/system/StructStatVfs;",   \
+                         &stat) || !(dvm_get_field)(vm, stat.l, field, "J", &value)) return false; \
+    if (bytes) {                                                                \
+      if (!(dvm_get_field)(vm, stat.l, "f_frsize", "J", &size)) return false;  \
+      value.j = (int64_t)((uint64_t)value.j * (uint64_t)size.j);                 \
+    }                                                                           \
+    ret(value.j);                                                               \
+  }
 
-STATFS_GET(statfs_block_size,   st.f_frsize,  RETI)
-STATFS_GET(statfs_block_count,  st.f_blocks,  RETI)
-STATFS_GET(statfs_avail_blocks, st.f_bavail,  RETI)
-STATFS_GET(statfs_free_blocks,  st.f_bfree,   RETI)
-STATFS_GET(statfs_block_size_l, st.f_frsize,  RETJ)
-STATFS_GET(statfs_block_count_l, st.f_blocks, RETJ)
-STATFS_GET(statfs_avail_blocks_l, st.f_bavail, RETJ)
-STATFS_GET(statfs_free_blocks_l, st.f_bfree,  RETJ)
-STATFS_GET(statfs_total_bytes, (int64_t)st.f_blocks * (int64_t)st.f_frsize, RETJ)
-STATFS_GET(statfs_avail_bytes, (int64_t)st.f_bavail * (int64_t)st.f_frsize, RETJ)
-STATFS_GET(statfs_free_bytes,  (int64_t)st.f_bfree  * (int64_t)st.f_frsize, RETJ)
+STATFS_GET(statfs_block_size, "f_frsize", false, RETI)
+STATFS_GET(statfs_block_count, "f_blocks", false, RETI)
+STATFS_GET(statfs_avail_blocks, "f_bavail", false, RETI)
+STATFS_GET(statfs_free_blocks, "f_bfree", false, RETI)
+STATFS_GET(statfs_block_size_l, "f_frsize", false, RETJ)
+STATFS_GET(statfs_block_count_l, "f_blocks", false, RETJ)
+STATFS_GET(statfs_avail_blocks_l, "f_bavail", false, RETJ)
+STATFS_GET(statfs_free_blocks_l, "f_bfree", false, RETJ)
+STATFS_GET(statfs_total_bytes, "f_blocks", true, RETJ)
+STATFS_GET(statfs_avail_bytes, "f_bavail", true, RETJ)
+STATFS_GET(statfs_free_bytes, "f_bfree", true, RETJ)
 #undef STATFS_GET
 
 static const struct rt_method rt_statfs[] = {
@@ -84409,6 +85434,7 @@ static bool at_current(struct dvm *vm, dvm_ref self,
 static const struct rt_field rt_activity_thread_fields[] = {
   { "mBoundApplication", "Landroid/app/ActivityThread$AppBindData;" },
   { "mInitialApplication", "Landroid/app/Application;" },
+  { "mInstrumentation", "Landroid/app/Instrumentation;" },
   { "mPackages", "Landroid/util/ArrayMap;" },
   { "mResourcePackages", "Landroid/util/ArrayMap;" }, F_END
 };
@@ -84595,9 +85621,9 @@ static bool base_adapter_observer(struct dvm *vm,dvm_ref self,const union dvm_va
                                   int nargs,union dvm_value *out)
 {
   const char *method=builtin_name();
-  const char *target=!strcmp(method,"registerDataSetObserver") ? "registerObserver" :
-                     !strcmp(method,"unregisterDataSetObserver") ? "unregisterObserver" :
-                     !strcmp(method,"notifyDataSetInvalidated") ? "notifyInvalidated" : "notifyChanged";
+  const char *target=dvm_streq(method,"registerDataSetObserver") ? "registerObserver" :
+                     dvm_streq(method,"unregisterDataSetObserver") ? "unregisterObserver" :
+                     dvm_streq(method,"notifyDataSetInvalidated") ? "notifyInvalidated" : "notifyChanged";
   bool registration=nargs>0;
   return am_vcall(vm,base_adapter_observable(vm,self),target,
                   registration ? "(Ljava/lang/Object;)V" : "()V",args,nargs,out);
@@ -84737,7 +85763,7 @@ static bool adapter_get_view(struct dvm *vm,dvm_ref self,const union dvm_value *
   (void)nargs;
   dvm_ref row=ARG(1).l;
   if(!row) {
-    bool dropdown=!strcmp(builtin_name(),"getDropDownView");
+    bool dropdown=builtin_is("getDropDownView");
     union dvm_value inflate[3]= {{.i=ui_int(vm,self,dropdown ? "dropDownResource" : "resource")},ARG(2),{.i=0}},result= {0};
     if(!am_vcall(vm,ui_obj(vm,self,"inflater","Landroid/view/LayoutInflater;"),"inflate",
                  "(ILandroid/view/ViewGroup;Z)Landroid/view/View;",inflate,3,&result))return false;
@@ -84956,12 +85982,12 @@ static bool grid_view_geometry(struct dvm *vm, dvm_ref self,
 {
   const char *property = builtin_name() + 3;
   const char *field;
-  if (!strcmp(property, "NumColumns")) field = nargs ? "requestedNumColumns" : "numColumns";
-  else if (!strcmp(property, "ColumnWidth")) field = nargs ? "requestedColumnWidth" : "columnWidth";
-  else if (!strcmp(property, "HorizontalSpacing")) field = nargs ? "requestedHorizontalSpacing" : "horizontalSpacing";
-  else if (!strcmp(property, "RequestedColumnWidth")) field = "requestedColumnWidth";
-  else if (!strcmp(property, "RequestedHorizontalSpacing")) field = "requestedHorizontalSpacing";
-  else if (!strcmp(property, "VerticalSpacing")) field = "verticalSpacing";
+  if (dvm_streq(property,"NumColumns")) field = nargs ? "requestedNumColumns" : "numColumns";
+  else if (dvm_streq(property,"ColumnWidth")) field = nargs ? "requestedColumnWidth" : "columnWidth";
+  else if (dvm_streq(property,"HorizontalSpacing")) field = nargs ? "requestedHorizontalSpacing" : "horizontalSpacing";
+  else if (dvm_streq(property,"RequestedColumnWidth")) field = "requestedColumnWidth";
+  else if (dvm_streq(property,"RequestedHorizontalSpacing")) field = "requestedHorizontalSpacing";
+  else if (dvm_streq(property,"VerticalSpacing")) field = "verticalSpacing";
   else field = "stretchMode";
   if (!nargs) RETI(ui_int(vm, self, field));
   if (ui_int(vm, self, field) == ARG(0).i) RETV();
@@ -86028,8 +87054,8 @@ static bool keyevent_modifier(struct dvm *vm, dvm_ref self, const union dvm_valu
   (void)args;
   (void)nargs;
   const char *name = builtin_name();
-  const int mask = !strcmp(name, "isShiftPressed") ? 0x1 : !strcmp(name, "isAltPressed") ? 0x2 :
-                   !strcmp(name, "isCtrlPressed") ? 0x1000 : 0x10000;
+  const int mask = dvm_streq(name,"isShiftPressed") ? 0x1 : dvm_streq(name,"isAltPressed") ? 0x2 :
+                   dvm_streq(name,"isCtrlPressed") ? 0x1000 : 0x10000;
   RETI((keyevent_int(vm, self, "metaState") & mask) != 0);
 }
 
@@ -86039,12 +87065,12 @@ static bool keyevent_flag(struct dvm *vm, dvm_ref self, const union dvm_value *a
   (void)args;
   (void)nargs;
   const char *name = builtin_name();
-  if (!strcmp(name, "startTracking")) {
+  if (dvm_streq(name,"startTracking")) {
     union dvm_value v = { .i = keyevent_int(vm, self, "flags") | KEY_FLAG_START_TRACKING };
     (void)(dvm_set_field)(vm, self, "flags", "I", v);
     RETV();
   }
-  const int mask = !strcmp(name, "isTracking") ? KEY_FLAG_TRACKING : KEY_FLAG_CANCELED;
+  const int mask = dvm_streq(name,"isTracking") ? KEY_FLAG_TRACKING : KEY_FLAG_CANCELED;
   RETI((keyevent_int(vm, self, "flags") & mask) != 0);
 }
 
@@ -86410,18 +87436,18 @@ static bool inet_is(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   static const uint8_t zero[16];
   static const uint8_t v6loop[16] = { [15] = 1 };
   bool r = false;
-  if (!strcmp(what, "isLoopbackAddress"))
+  if (dvm_streq(what,"isLoopbackAddress"))
     r = n == 4 ? b[0] == 127 : n == 16 && !memcmp(b, v6loop, 16);
-  else if (!strcmp(what, "isAnyLocalAddress"))
+  else if (dvm_streq(what,"isAnyLocalAddress"))
     r = n && !memcmp(b, zero, (size_t)n);
-  else if (!strcmp(what, "isLinkLocalAddress"))
+  else if (dvm_streq(what,"isLinkLocalAddress"))
     r = n == 4 ? b[0] == 169 && b[1] == 254
         : n == 16 && b[0] == 0xfe && (b[1] & 0xc0) == 0x80;
-  else if (!strcmp(what, "isSiteLocalAddress"))
+  else if (dvm_streq(what,"isSiteLocalAddress"))
     r = n == 4 ? b[0] == 10 || (b[0] == 172 && (b[1] & 0xf0) == 16) ||
         (b[0] == 192 && b[1] == 168)
         : n == 16 && b[0] == 0xfe && (b[1] & 0xc0) == 0xc0;
-  else if (!strcmp(what, "isMulticastAddress"))
+  else if (dvm_streq(what,"isMulticastAddress"))
     r = n == 4 ? (b[0] & 0xf0) == 0xe0 : n == 16 && b[0] == 0xff;
   RETI(r);
 }
@@ -87818,6 +88844,126 @@ static const struct rt_method rt_socket[] = {
   M_END,
 };
 
+#ifdef _WIN32
+/* SPDX-License-Identifier: MPL-2.0 */
+/* Android filesystem LocalSocket client and its first-byte descriptor handoff. */
+struct rt_local_socket { int fd, right; bool closed, wrote; };
+static void local_socket_free(void *p)
+{
+  struct rt_local_socket *s = p;
+  if (s->fd >= 0) luna_fd_close(s->fd);
+  if (s->right >= 0) luna_fd_close(s->right);
+  free(s);
+}
+static bool local_init(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                       int nargs, union dvm_value *out)
+{
+  (void)args; (void)nargs;
+  struct dvm_object *o = dvm__obj(vm,self);
+  struct rt_local_socket *s = calloc(1,sizeof *s);
+  if (!s) { dvm__throw(vm,"java/lang/OutOfMemoryError","LocalSocket"); return false; }
+  s->fd = s->right = -1;
+  o->data = s;
+  o->data_destroy = local_socket_free;
+  RETV();
+}
+static bool local_addr_init(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                            int nargs, union dvm_value *out)
+{
+  dvm_set_field(vm,self,"name","Ljava/lang/String;",ARG(0));
+  RETV();
+}
+static bool local_io(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                     int nargs, union dvm_value *out)
+{
+  const char *name = builtin_name();
+  if (dvm_streq(name,"write")) {
+    union dvm_value socket = {0};
+    dvm_get_field(vm,self,"socket","Landroid/net/LocalSocket;",&socket);
+    self = socket.l;
+  }
+  struct dvm_object *o = dvm__obj(vm,self);
+  struct rt_local_socket *s = o && o->data_destroy == local_socket_free ? o->data : NULL;
+  if (!s) { dvm__throw(vm,"java/io/IOException","Uninitialized LocalSocket"); return false; }
+  if (dvm_streq(name,"close")) {
+    if (s->fd >= 0) luna_fd_close(s->fd);
+    if (s->right >= 0) luna_fd_close(s->right);
+    s->fd = s->right = -1;
+    s->closed = true;
+    RETV();
+  }
+  if (s->closed) { dvm__throw(vm,"java/io/IOException","Closed LocalSocket"); return false; }
+  if (dvm_streq(name,"connect")) {
+    union dvm_value path = {0};
+    dvm_get_field(vm,ARG(0).l,"name","Ljava/lang/String;",&path);
+    const char *value = path.l ? dvm_string_utf8(vm,path.l) : NULL;
+    if (s->fd >= 0 || !value || value[0] != '/') {
+      dvm__throw(vm,"java/io/IOException","Expected an unconnected filesystem LocalSocket"); return false;
+    }
+    char *copy = strdup(value);
+    if (!copy) { dvm__throw(vm,"java/lang/OutOfMemoryError","LocalSocket address"); return false; }
+    unsigned depth = dvm_gil_unlock_all(vm);
+    int fd = arm_exec_local_connect(copy);
+    int error = errno;
+    free(copy);
+    dvm_gil_relock(vm,depth);
+    if (fd < 0 || s->closed || s->fd >= 0) {
+      if (fd >= 0) luna_fd_close(fd);
+      dvm__throw(vm,"java/io/IOException","LocalSocket connect: %s",strerror(fd < 0 ? error : EBUSY));
+      return false;
+    }
+    s->fd = fd;
+    RETV();
+  }
+  if (s->fd < 0) { dvm__throw(vm,"java/io/IOException","LocalSocket is not connected"); return false; }
+  if (dvm_streq(name,"setFileDescriptorsForSend")) {
+    struct dvm_object *array = dvm__obj(vm,ARG(0).l);
+    int right = -1;
+    if (array && array->length) {
+      if (array->kind != DVM_OBJ_ARRAY || array->length != 1 || s->wrote) {
+        dvm__throw(vm,"java/io/IOException","Only one descriptor on the first write is supported"); return false;
+      }
+      right = luna_fd_dup(player_fd_of(vm,((dvm_ref *)array->data)[0]),0,0);
+      if (right < 0) { dvm__throw(vm,"java/io/IOException","Invalid file descriptor"); return false; }
+    }
+    if (s->right >= 0) luna_fd_close(s->right);
+    s->right = right;
+    RETV();
+  }
+  if (dvm_streq(name,"getOutputStream")) {
+    dvm_ref stream = dvm_new_object(vm,dvm__class_by_desc(vm,"Landroid/net/LocalSocketImpl$SocketOutputStream;"));
+    if (!stream) return false;
+    dvm_set_field(vm,stream,"socket","Landroid/net/LocalSocket;",(union dvm_value){.l=self});
+    RETL(stream);
+  }
+  int fd = luna_fd_dup(s->fd,0,0), right = s->right;
+  unsigned char byte = (unsigned char)ARG(0).i;
+  s->right = -1;
+  s->wrote = true;
+  unsigned depth = dvm_gil_unlock_all(vm);
+  int rc = fd < 0 ? -1 : right >= 0 ? luna_local_send_right(fd,right,byte)
+                                    : luna_socket_send(fd,&byte,1,0) == 1 ? 0 : -1;
+  int error = errno;
+  if (right >= 0) luna_fd_close(right);
+  if (fd >= 0) luna_fd_close(fd);
+  dvm_gil_relock(vm,depth);
+  if (rc) { dvm__throw(vm,"java/io/IOException","LocalSocket write: %s",strerror(error)); return false; }
+  RETV();
+}
+static const struct rt_method rt_local_socket[] = {
+  M("<init>","()V",local_init), M("close","()V",local_io),
+  M("connect","(Landroid/net/LocalSocketAddress;)V",local_io),
+  M("setFileDescriptorsForSend","([Ljava/io/FileDescriptor;)V",local_io),
+  M("getOutputStream","()Ljava/io/OutputStream;",local_io), M_END
+};
+static const struct rt_method rt_local_address[] = {
+  M("<init>","(Ljava/lang/String;Landroid/net/LocalSocketAddress$Namespace;)V",local_addr_init), M_END
+};
+static const struct rt_method rt_local_out[] = { M("write","(I)V",local_io), M_END };
+static const struct rt_field rt_local_addr_fields[] = { {"name","Ljava/lang/String;"}, F_END };
+static const struct rt_field rt_local_out_fields[] = { {"socket","Landroid/net/LocalSocket;"}, F_END };
+#endif
+
 /* --- SocketFactory ------------------------------------------------------- */
 
 static dvm_ref new_socket(struct dvm *vm, const char *desc)
@@ -89024,8 +90170,8 @@ static bool sslp_get(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   (void)args;
   (void)nargs;
   const char *name = builtin_name();
-  const char *field = !strcmp(name, "getCipherSuites") ? "cipherSuites"
-                      : !strcmp(name, "getProtocols") ? "protocols"
+  const char *field = dvm_streq(name,"getCipherSuites") ? "cipherSuites"
+                      : dvm_streq(name,"getProtocols") ? "protocols"
                       : "applicationProtocols";
   union dvm_value v = { 0 };
   (void)(dvm_get_field)(vm, self, field, "[Ljava/lang/String;", &v);
@@ -89038,9 +90184,9 @@ static bool sslp_set(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   (void)nargs;
   (void)out;
   const char *name = builtin_name();
-  const bool alpn = !strcmp(name, "setApplicationProtocols");
+  const bool alpn = dvm_streq(name,"setApplicationProtocols");
   const char *field = alpn ? "applicationProtocols"
-                      : !strcmp(name, "setCipherSuites") ? "cipherSuites"
+                      : dvm_streq(name,"setCipherSuites") ? "cipherSuites"
                       : "protocols";
   if (!ARG(0).l && alpn) {
     dvm__throw(vm, "java/lang/IllegalArgumentException",
@@ -90123,7 +91269,7 @@ static bool x509_getPublicKey(struct dvm *vm, dvm_ref self,
                     : id == EVP_PKEY_ED25519 ? "Ed25519" : "RSA";
   X509_free(x);
   if (enc) dvm_pin(vm, enc);
-  dvm_ref key = key_make(vm, "Ljava/security/PublicKey;", enc, alg, 2);
+  dvm_ref key = key_make(vm, kf_key_class(alg, 2), enc, alg, 2);
   if (enc) dvm_unpin(vm, enc);
   RETL(key);
 }
@@ -90191,6 +91337,160 @@ static bool x509_checkValidity(struct dvm *vm, dvm_ref self,
     return false;
   }
   RETV();
+}
+
+/* Certificate.verify(PublicKey[, provider]): checks this certificate's
+ * signature against `key`.  OpenSSL parses the certificate and the key's
+ * X.509 SubjectPublicKeyInfo encoding, so nothing is decided from the
+ * guest-visible fields. */
+static bool x509_verify(struct dvm *vm, dvm_ref self,
+                        const union dvm_value *args, int nargs,
+                        union dvm_value *out)
+{
+  (void)nargs;
+  (void)out;
+  if (!ARG(0).l) {
+    dvm__throw(vm, "java/security/InvalidKeyException", "key is null");
+    return false;
+  }
+  union dvm_value enc = { 0 };
+  if (!am_vcall(vm, ARG(0).l, "getEncoded", "()[B", NULL, 0, &enc)) return false;
+  struct dvm_object *ea = enc.l ? dvm__obj(vm, enc.l) : NULL;
+  if (!ea || ea->kind != DVM_OBJ_ARRAY || !ea->data) {
+    dvm__throw(vm, "java/security/InvalidKeyException", "key has no encoding");
+    return false;
+  }
+  const unsigned char *kp = ea->data;
+  EVP_PKEY *key = d2i_PUBKEY(NULL, &kp, (long)ea->length);
+  X509 *x = x509_of(vm, self);
+  if (!x || !key) {
+    if (x) X509_free(x);
+    if (key) EVP_PKEY_free(key);
+    dvm__throw(vm, !key ? "java/security/InvalidKeyException"
+                        : "java/security/cert/CertificateException",
+               !key ? "invalid public key encoding" : "invalid certificate encoding");
+    return false;
+  }
+  const int ok = X509_verify(x, key);
+  ERR_clear_error();
+  X509_free(x);
+  EVP_PKEY_free(key);
+  if (ok != 1) {
+    dvm__throw(vm, "java/security/SignatureException", "Signature does not match.");
+    return false;
+  }
+  RETV();
+}
+
+/* getKeyUsage(): the nine KeyUsage bits, or null when the certificate has no
+ * KeyUsage extension. */
+static bool x509_getKeyUsage(struct dvm *vm, dvm_ref self,
+                             const union dvm_value *args, int nargs,
+                             union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  X509 *x = x509_of(vm, self);
+  ASN1_BIT_STRING *bits = x ? X509_get_ext_d2i(x, NID_key_usage, NULL, NULL) : NULL;
+  if (x) X509_free(x);
+  if (!bits) RETL(0);
+  int n = ASN1_STRING_length(bits) * 8;
+  if (n < 9) n = 9;
+  dvm_ref arr = dvm_new_array(vm, 'Z', "Z", (uint32_t)n);
+  uint8_t *flags = arr ? dvm_array_data(vm, arr) : NULL;
+  for (int i = 0; flags && i < n; ++i) flags[i] = (uint8_t)(ASN1_BIT_STRING_get_bit(bits, i) ? 1 : 0);
+  ASN1_BIT_STRING_free(bits);
+  RETL(arr);
+}
+
+/* getBasicConstraints(): pathLenConstraint of a CA (Integer.MAX_VALUE when
+ * unbounded), -1 when the certificate is not a CA. */
+static bool x509_getBasicConstraints(struct dvm *vm, dvm_ref self,
+                                     const union dvm_value *args, int nargs,
+                                     union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  X509 *x = x509_of(vm, self);
+  BASIC_CONSTRAINTS *bc = x ? X509_get_ext_d2i(x, NID_basic_constraints, NULL, NULL) : NULL;
+  if (x) X509_free(x);
+  if (!bc || !bc->ca) {
+    if (bc) BASIC_CONSTRAINTS_free(bc);
+    RETI(-1);
+  }
+  const long len = bc->pathlen ? ASN1_INTEGER_get(bc->pathlen) : 0x7fffffffL;
+  BASIC_CONSTRAINTS_free(bc);
+  RETI(len);
+}
+
+static bool x509_getSigAlgName(struct dvm *vm, dvm_ref self,
+                               const union dvm_value *args, int nargs,
+                               union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  X509 *x = x509_of(vm, self);
+  if (!x) RETL(0);
+  const int nid = X509_get_signature_nid(x);
+  X509_free(x);
+  const char *name = nid == NID_undef ? NULL : OBJ_nid2sn(nid);
+  RETL(name ? dvm_new_string(vm, name) : 0);
+}
+
+/* getExtendedKeyUsage(): the ExtKeyUsage purpose OIDs in dotted form, or null
+ * when the certificate carries no such extension. */
+static bool x509_getExtendedKeyUsage(struct dvm *vm, dvm_ref self,
+                                     const union dvm_value *args, int nargs,
+                                     union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  X509 *x = x509_of(vm, self);
+  EXTENDED_KEY_USAGE *eku = x ? X509_get_ext_d2i(x, NID_ext_key_usage, NULL, NULL) : NULL;
+  if (x) X509_free(x);
+  if (!eku) RETL(0);
+  dvm_ref list = coll_new_list(vm, "Ljava/util/ArrayList;");
+  if (list) dvm_pin(vm, list);
+  for (int i = 0; list && i < sk_ASN1_OBJECT_num(eku); ++i) {
+    char oid[128];
+    if (OBJ_obj2txt(oid, sizeof oid, sk_ASN1_OBJECT_value(eku, i), 1) <= 0) continue;
+    union dvm_value item = { .l = dvm_new_string(vm, oid) }, ign;
+    (void)list_add(vm, list, &item, 1, &ign);
+  }
+  EXTENDED_KEY_USAGE_free(eku);
+  if (list) dvm_unpin(vm, list);
+  RETL(list);
+}
+
+/* X509Extension.getExtensionValue(oid): the extension's extnValue as a
+ * DER OCTET STRING (tag and length included), or null when absent. */
+static bool x509_getExtensionValue(struct dvm *vm, dvm_ref self,
+                                   const union dvm_value *args, int nargs,
+                                   union dvm_value *out)
+{
+  (void)nargs;
+  const char *oid = ARG(0).l ? dvm_string_utf8(vm, ARG(0).l) : NULL;
+  if (!oid) {
+    dvm__throw(vm, "java/lang/NullPointerException", "oid");
+    return false;
+  }
+  X509 *x = x509_of(vm, self);
+  ASN1_OBJECT *obj = x ? OBJ_txt2obj(oid, 1) : NULL;
+  const int at = obj ? X509_get_ext_by_OBJ(x, obj, -1) : -1;
+  dvm_ref bytes = 0;
+  if (at >= 0) {
+    ASN1_OCTET_STRING *value = X509_EXTENSION_get_data(X509_get_ext(x, at));
+    const int len = i2d_ASN1_OCTET_STRING(value, NULL);
+    bytes = len > 0 ? dvm_new_array(vm, 'B', "B", (uint32_t)len) : 0;
+    if (bytes) {
+      unsigned char *p = dvm_array_data(vm, bytes);
+      i2d_ASN1_OCTET_STRING(value, &p);
+    }
+  }
+  if (obj) ASN1_OBJECT_free(obj);
+  if (x) X509_free(x);
+  ERR_clear_error();
+  RETL(bytes);
 }
 
 static bool x509_getType(struct dvm *vm, dvm_ref self,
@@ -91014,7 +92314,7 @@ static bool jul_log(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   (void)out;
   const char *name = builtin_name();
   const char *sig = builtin_sig();
-  if (!strcmp(name, "log") && sig &&
+  if (dvm_streq(name,"log") && sig &&
       !strcmp(sig, "(Ljava/util/logging/LogRecord;)V")) {
     if (ARG(0).l && !jul_log_record(vm, self, ARG(0).l)) return false;
     RETV();
@@ -91042,7 +92342,7 @@ static bool jul_log(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   }
   /* logp(level, sourceClass, sourceMethod, msg, ...) */
   dvm_ref src_class = 0, src_method = 0;
-  if (!strcmp(name, "logp")) {
+  if (dvm_streq(name,"logp")) {
     src_class = ARG(1).l;
     src_method = ARG(2).l;
     argi = 3;
@@ -92110,15 +93410,15 @@ static bool inflater_query(struct dvm *vm, dvm_ref self,
   struct rt_inflater *f = inflater_of(vm, self);
   if (!inflater_check(vm, f)) return false;
   const char *n = builtin_name();
-  if (!strcmp(n, "finished")) RETI(f->finished);
-  if (!strcmp(n, "needsDictionary")) RETI(f->needs_dict);
-  if (!strcmp(n, "needsInput")) RETI(f->zs.avail_in == 0);
-  if (!strcmp(n, "getRemaining")) RETI((int32_t)f->zs.avail_in);
-  if (!strcmp(n, "getAdler")) RETI((int32_t)f->zs.adler);
-  if (!strcmp(n, "getTotalIn")) RETI((int32_t)f->zs.total_in);
-  if (!strcmp(n, "getTotalOut")) RETI((int32_t)f->zs.total_out);
-  if (!strcmp(n, "getBytesRead")) RETJ((int64_t)f->zs.total_in);
-  if (!strcmp(n, "getBytesWritten")) RETJ((int64_t)f->zs.total_out);
+  if (dvm_streq(n,"finished")) RETI(f->finished);
+  if (dvm_streq(n,"needsDictionary")) RETI(f->needs_dict);
+  if (dvm_streq(n,"needsInput")) RETI(f->zs.avail_in == 0);
+  if (dvm_streq(n,"getRemaining")) RETI((int32_t)f->zs.avail_in);
+  if (dvm_streq(n,"getAdler")) RETI((int32_t)f->zs.adler);
+  if (dvm_streq(n,"getTotalIn")) RETI((int32_t)f->zs.total_in);
+  if (dvm_streq(n,"getTotalOut")) RETI((int32_t)f->zs.total_out);
+  if (dvm_streq(n,"getBytesRead")) RETJ((int64_t)f->zs.total_in);
+  if (dvm_streq(n,"getBytesWritten")) RETJ((int64_t)f->zs.total_out);
   RETI(0);
 }
 
@@ -92375,13 +93675,13 @@ static bool deflater_query(struct dvm *vm, dvm_ref self,
   struct rt_deflater *f = deflater_of(vm, self);
   if (!deflater_check(vm, f)) return false;
   const char *n = builtin_name();
-  if (!strcmp(n, "finished")) RETI(f->finished);
-  if (!strcmp(n, "needsInput")) RETI(f->zs.avail_in == 0);
-  if (!strcmp(n, "getAdler")) RETI((int32_t)f->zs.adler);
-  if (!strcmp(n, "getTotalIn")) RETI((int32_t)f->zs.total_in);
-  if (!strcmp(n, "getTotalOut")) RETI((int32_t)f->zs.total_out);
-  if (!strcmp(n, "getBytesRead")) RETJ((int64_t)f->zs.total_in);
-  if (!strcmp(n, "getBytesWritten")) RETJ((int64_t)f->zs.total_out);
+  if (dvm_streq(n,"finished")) RETI(f->finished);
+  if (dvm_streq(n,"needsInput")) RETI(f->zs.avail_in == 0);
+  if (dvm_streq(n,"getAdler")) RETI((int32_t)f->zs.adler);
+  if (dvm_streq(n,"getTotalIn")) RETI((int32_t)f->zs.total_in);
+  if (dvm_streq(n,"getTotalOut")) RETI((int32_t)f->zs.total_out);
+  if (dvm_streq(n,"getBytesRead")) RETJ((int64_t)f->zs.total_in);
+  if (dvm_streq(n,"getBytesWritten")) RETJ((int64_t)f->zs.total_out);
   RETI(0);
 }
 
@@ -92501,18 +93801,18 @@ static bool os_file_operation(struct dvm *vm,dvm_ref self,const union dvm_value 
     return false;
   }
   char a[DVM_PATH_MAX],b[DVM_PATH_MAX];
-  const char *host=arm_exec_map_guest_path(!strcmp(name,"symlink") ? second : first,a,sizeof a);
+  const char *host=arm_exec_map_guest_path(dvm_streq(name,"symlink") ? second : first,a,sizeof a);
   if (!host) {
     throw_errno(vm,name,errno ? errno : ENOENT);
     return false;
   }
   int result=-1;
-  if (!strcmp(name,"symlink")) result=luna_symlink_create(first,host);
-  else if (!strcmp(name,"unlink")) result=luna_file_unlink(host);
-  else if (!strcmp(name,"rename")) {
+  if (dvm_streq(name,"symlink")) result=luna_symlink_create(first,host);
+  else if (dvm_streq(name,"unlink")) result=luna_file_unlink(host);
+  else if (dvm_streq(name,"rename")) {
     const char *dest=arm_exec_map_guest_path(second,b,sizeof b);
     if (dest) result=luna_file_rename(host,dest);
-  } else if (!strcmp(name,"readlink")) {
+  } else if (dvm_streq(name,"readlink")) {
     char target[DVM_PATH_MAX];
     ptrdiff_t n=luna_file_readlink(host,target,sizeof target-1);
     if (n>=0) {
@@ -92521,7 +93821,7 @@ static bool os_file_operation(struct dvm *vm,dvm_ref self,const union dvm_value 
     }
   } else {
     luna_file_info st;
-    result=luna_file_infoat(LUNA_AT_FDCWD,host,&st,!strcmp(name,"lstat") ? LUNA_AT_NOFOLLOW : 0);
+    result=luna_file_infoat(LUNA_AT_FDCWD,host,&st,dvm_streq(name,"lstat") ? LUNA_AT_NOFOLLOW : 0);
     if (!result) {
       dvm_ref object=dvm_new_object(vm,dvm_find_class(vm,"android/system/StructStat"));
       if (!object) return false;
@@ -92633,7 +93933,7 @@ static bool builtin_enum_values(struct dvm *vm, dvm_ref self,
   int n = 0;
   for (int i = 0; i < c->nsfields; ++i)
     if (!strcmp(c->sfields[i].type, c->desc) && c->sslots[i].l) ++n;
-  if (!strcmp(builtin_name(), "valueOf")) {
+  if (builtin_is("valueOf")) {
     const char *want = nargs && ARG(0).l ? dvm_string_utf8(vm, ARG(0).l) : NULL;
     if (!want) {
       dvm__throw(vm, "java/lang/NullPointerException", "enum name is null");
@@ -92839,18 +94139,18 @@ static bool color_space_info(struct dvm *vm, dvm_ref self,
   const char *method = builtin_name();
   int id = color_space_id(vm,self);
   const struct rt_color_definition *d = &rt_color_definitions[id];
-  if (!strcmp(method,"getId")) RETI(id);
-  if (!strcmp(method,"getName")) {
+  if (dvm_streq(method,"getId")) RETI(id);
+  if (dvm_streq(method,"getName")) {
     union dvm_value name= {0};
     (void)(dvm_get_field)(vm,self,"name","Ljava/lang/String;",&name);
     RETL(name.l);
   }
-  if (!strcmp(method,"isSrgb")) RETI(id == 0);
-  if (!strcmp(method,"isWideGamut")) RETI(color_wide(id));
-  if (!strcmp(method,"getComponentCount")) RETI(3);
-  if (!strcmp(method,"getMinValue")) RETF(id == 15 && ARG(0).i != 0 ? -128 : d->min);
-  if (!strcmp(method,"getMaxValue")) RETF(id == 15 && ARG(0).i != 0 ? 128 : d->max);
-  if (!strcmp(method,"getModel")) {
+  if (dvm_streq(method,"isSrgb")) RETI(id == 0);
+  if (dvm_streq(method,"isWideGamut")) RETI(color_wide(id));
+  if (dvm_streq(method,"getComponentCount")) RETI(3);
+  if (dvm_streq(method,"getMinValue")) RETF(id == 15 && ARG(0).i != 0 ? -128 : d->min);
+  if (dvm_streq(method,"getMaxValue")) RETF(id == 15 && ARG(0).i != 0 ? 128 : d->max);
+  if (dvm_streq(method,"getModel")) {
     const char *name = id < 14 ? "RGB" : id == 14 ? "XYZ" : "LAB";
     union dvm_value model = {0};
     (void)dvm_get_static(vm, dvm__class_by_desc(vm,"Landroid/graphics/ColorSpace$Model;"),
@@ -92928,7 +94228,7 @@ static bool color_space_xyz(struct dvm *vm, dvm_ref self,
   float *pixels=object->data;
   double v[3];
   for (int k=0; k<3; ++k) v[k]=nargs == 3 ? args[k].f : pixels[k];
-  bool from = !strcmp(builtin_name(),"fromXyz");
+  bool from = builtin_is("fromXyz");
   const struct rt_color_definition *d=&rt_color_definitions[id];
   if (id < 14) {
     double m[9];
@@ -92972,7 +94272,7 @@ static bool color_rgb_data(struct dvm *vm, dvm_ref self,
   int id=color_space_id(vm,self);
   const char *method=builtin_name();
   const struct rt_color_definition *d=&rt_color_definitions[id];
-  int count=!strcmp(method,"getPrimaries") ? 6 : !strcmp(method,"getWhitePoint") ? 2 : 9;
+  int count=dvm_streq(method,"getPrimaries") ? 6 : dvm_streq(method,"getWhitePoint") ? 2 : 9;
   dvm_ref array=nargs ? ARG(0).l : dvm_new_array(vm,'F',"F",(uint32_t)count);
   if (!array) {
     dvm__throw(vm,"java/lang/NullPointerException","color data");
@@ -92989,7 +94289,7 @@ static bool color_rgb_data(struct dvm *vm, dvm_ref self,
   else if (count == 2) values=d->white;
   else {
     color_transform(id,m);
-    if (!strcmp(method,"getInverseTransform")) {
+    if (dvm_streq(method,"getInverseTransform")) {
       double inv[9];
       color_inverse(m,inv);
       memcpy(m,inv,sizeof m);
@@ -94086,31 +95386,31 @@ static bool va_property(struct dvm *vm, dvm_ref self, const union dvm_value *arg
                         int nargs, union dvm_value *out)
 {
   const char *name = builtin_name();
-  if (!strcmp(name, "setDuration") || !strcmp(name, "setStartDelay")) {
+  if (dvm_streq(name,"setDuration") || dvm_streq(name,"setStartDelay")) {
     if (ARG(0).j < 0) {
       dvm__throw(vm, "java/lang/IllegalArgumentException", "negative animator duration/delay");
       return false;
     }
-    anim_set_j(vm, self, !strcmp(name, "setDuration") ? "duration" : "delay", ARG(0).j);
+    anim_set_j(vm, self, dvm_streq(name,"setDuration") ? "duration" : "delay", ARG(0).j);
     RETL(self);
   }
-  if (!strcmp(name, "getDuration")) RETJ(anim_j(vm, self, "duration"));
-  if (!strcmp(name, "setRepeatCount") || !strcmp(name, "setRepeatMode")) {
-    rt_set_int(vm, self, !strcmp(name, "setRepeatCount") ? "repeatCount" : "repeatMode", ARG(0).i);
+  if (dvm_streq(name,"getDuration")) RETJ(anim_j(vm, self, "duration"));
+  if (dvm_streq(name,"setRepeatCount") || dvm_streq(name,"setRepeatMode")) {
+    rt_set_int(vm, self, dvm_streq(name,"setRepeatCount") ? "repeatCount" : "repeatMode", ARG(0).i);
     RETV();
   }
-  if (!strcmp(name, "setInterpolator")) {
+  if (dvm_streq(name,"setInterpolator")) {
     (void)(dvm_set_field)(vm, self, "interpolator", "Landroid/animation/TimeInterpolator;", ARG(0));
     RETV();
   }
-  if (!strcmp(name, "isRunning") || !strcmp(name, "isStarted")) RETI(rt_get_int(vm, self, "running"));
+  if (dvm_streq(name,"isRunning") || dvm_streq(name,"isStarted")) RETI(rt_get_int(vm, self, "running"));
   union dvm_value fraction = { 0 };
   (void)(dvm_get_field)(vm, self, "fraction", "F", &fraction);
-  if (!strcmp(name, "getAnimatedFraction")) {
+  if (dvm_streq(name,"getAnimatedFraction")) {
     *out = fraction;
     return true;
   }
-  if (!strcmp(name, "getAnimatedValue")) {
+  if (dvm_streq(name,"getAnimatedValue")) {
     union dvm_value integers = {0};
     (void)(dvm_get_field)(vm, self, "intValues", "[I", &integers);
     struct dvm_object *ints = dvm__obj(vm, integers.l);
@@ -94133,8 +95433,8 @@ static bool va_property(struct dvm *vm, dvm_ref self, const union dvm_value *arg
     union dvm_value v = { .f = value };
     RETL(box_make(vm, "Ljava/lang/Float;", v));
   }
-  if (!strcmp(name, "addListener") || !strcmp(name, "addUpdateListener")) {
-    const char *field = !strcmp(name, "addListener") ? "listeners" : "updates";
+  if (dvm_streq(name,"addListener") || dvm_streq(name,"addUpdateListener")) {
+    const char *field = dvm_streq(name,"addListener") ? "listeners" : "updates";
     union dvm_value list = { 0 }, ignored = { 0 };
     (void)(dvm_get_field)(vm, self, field, "Ljava/util/List;", &list);
     if (!list.l) {
@@ -94177,7 +95477,7 @@ static bool named_float_property_access(struct dvm *vm, dvm_ref self,
     dvm__throw(vm, "java/lang/IllegalArgumentException", "invalid animator target or property");
     return false;
   }
-  bool set = !strcmp(builtin_name(), "set");
+  bool set = builtin_is("set");
   size_t method_size = strlen(name) + 4;
   char *method = malloc(method_size);
   if (!method) {
@@ -94226,13 +95526,13 @@ static bool property_access(struct dvm *vm, dvm_ref self, const union dvm_value 
 {
   (void)nargs;
   const char *name = builtin_name();
-  if (!strcmp(name, "<init>")) {
+  if (dvm_streq(name,"<init>")) {
     (void)(dvm_set_field)(vm, self, "type", "Ljava/lang/Class;", ARG(0));
     (void)(dvm_set_field)(vm, self, "name", "Ljava/lang/String;", ARG(1));
     RETV();
   }
   union dvm_value v = { 0 };
-  if (!strcmp(name, "getName")) (void)(dvm_get_field)(vm, self, "name", "Ljava/lang/String;", &v);
+  if (dvm_streq(name,"getName")) (void)(dvm_get_field)(vm, self, "name", "Ljava/lang/String;", &v);
   else (void)(dvm_get_field)(vm, self, "type", "Ljava/lang/Class;", &v);
   RETL(v.l);
 }
@@ -94242,7 +95542,10 @@ static const struct rt_field rt_property_fields[] = {
 static const struct rt_method rt_property[] = {
   M("<init>", "(Ljava/lang/Class;Ljava/lang/String;)V", property_access),
   M("getName", "()Ljava/lang/String;", property_access),
-  M("getType", "()Ljava/lang/Class;", property_access), M_END,
+  M("getType", "()Ljava/lang/Class;", property_access),
+  M("isReadOnly", "()Z", property_isReadOnly),
+  M("set", "(Ljava/lang/Object;Ljava/lang/Object;)V", property_set),
+  { "get", "(Ljava/lang/Object;)Ljava/lang/Object;", NULL, DEX_ACC_ABSTRACT }, M_END,
 };
 static const struct rt_field rt_object_animator_fields[] = {
   { "autoCancel", "Z" }, { "animationOwner", "Ljava/lang/Thread;" },
@@ -94389,7 +95692,7 @@ static bool va_control(struct dvm *vm, dvm_ref self, const union dvm_value *args
 {
   (void)args;
   (void)nargs;
-  bool start = !strcmp(builtin_name(), "start");
+  bool start = builtin_is("start");
   if (start && !oa_auto_cancel(vm,self)) return false;
   bool running = rt_get_int(vm, self, "running");
   rt_set_int(vm, self, "generation", rt_get_int(vm, self, "generation") + 1);
@@ -94428,7 +95731,7 @@ static bool va_control(struct dvm *vm, dvm_ref self, const union dvm_value *args
     va_notify(vm, self, false, "onAnimationStart");
     va_post(vm, self, (uint64_t)delay);
   } else if (running) {
-    if (!strcmp(builtin_name(), "cancel")) va_notify(vm, self, false, "onAnimationCancel");
+    if (builtin_is("cancel")) va_notify(vm, self, false, "onAnimationCancel");
     else {
       union dvm_value v = { .f = 1.0f };
       (void)(dvm_set_field)(vm, self, "fraction", "F", v);
@@ -94468,7 +95771,7 @@ static bool va_remove_listeners(struct dvm *vm, dvm_ref self, const union dvm_va
   (void)(dvm_get_field)(vm, self, field, "Ljava/util/List;", &list);
   struct rt_list *l = list.l ? list_of(vm, list.l) : NULL;
   if (!l) RETV();
-  if (!strcmp(name, "removeAllListeners") || !strcmp(name, "removeAllUpdateListeners")) {
+  if (dvm_streq(name,"removeAllListeners") || dvm_streq(name,"removeAllUpdateListeners")) {
     l->size = 0;
     ++l->mod_count;
     RETV();
@@ -94580,7 +95883,7 @@ static bool as_play_group(struct dvm *vm, dvm_ref self, const union dvm_value *a
 {
   (void)nargs;
   (void)out;
-  const bool sequential = strcmp(builtin_name(), "playSequentially") == 0;
+  const bool sequential = builtin_is("playSequentially");
   struct dvm_object *arr = ARG(0).l ? dvm__obj(vm, ARG(0).l) : NULL;
   struct rt_list *lst = arr && arr->kind != DVM_OBJ_ARRAY ? list_of(vm, ARG(0).l) : NULL;
   const uint32_t n = arr && arr->kind == DVM_OBJ_ARRAY ? arr->length : lst ? lst->size : 0;
@@ -94602,14 +95905,14 @@ static bool asb_relate(struct dvm *vm, dvm_ref self, const union dvm_value *args
   (void)(dvm_get_field)(vm, self, "set", "Landroid/animation/AnimatorSet;", &set);
   (void)(dvm_get_field)(vm, self, "node", "Landroid/animation/Animator;", &node);
   const char *name = builtin_name();
-  if (!strcmp(name, "after") && !strcmp(builtin_sig(), "(J)Landroid/animation/AnimatorSet$Builder;")) {
+  if (dvm_streq(name,"after") && !strcmp(builtin_sig(), "(J)Landroid/animation/AnimatorSet$Builder;")) {
     /* after(delay): the current node waits `delay` ms. */
     anim_set_j(vm, node.l, "delay", anim_j(vm, node.l, "delay") + ARG(0).j);
     RETL(self);
   }
   int me = as_index(vm, set.l, node.l, true), other = as_index(vm, set.l, ARG(0).l, true);
-  if (!strcmp(name, "before")) as_edge(vm, set.l, other, me);
-  else if (!strcmp(name, "after")) as_edge(vm, set.l, me, other);
+  if (dvm_streq(name,"before")) as_edge(vm, set.l, other, me);
+  else if (dvm_streq(name,"after")) as_edge(vm, set.l, me, other);
   (void)nargs;
   RETL(self);
 }
@@ -94696,7 +95999,7 @@ static bool as_control(struct dvm *vm, dvm_ref self, const union dvm_value *args
   const uint32_t n = cl ? cl->size : 0;
   const bool was_running = rt_get_int(vm, self, "running") != 0;
   rt_set_int(vm, self, "generation", rt_get_int(vm, self, "generation") + 1);
-  if (!strcmp(name, "start")) {
+  if (dvm_streq(name,"start")) {
     int64_t *starts = n ? calloc(n, sizeof *starts) : NULL;
     if (n && !starts) {
       dvm__throw(vm, "java/lang/OutOfMemoryError", "AnimatorSet");
@@ -94744,7 +96047,7 @@ static bool as_control(struct dvm *vm, dvm_ref self, const union dvm_value *args
   }
   rt_set_int(vm, self, "running", 0);
   if (was_running) {
-    if (!strcmp(name, "cancel")) va_notify(vm, self, false, "onAnimationCancel");
+    if (dvm_streq(name,"cancel")) va_notify(vm, self, false, "onAnimationCancel");
     va_notify(vm, self, false, "onAnimationEnd");
   }
   RETV();
@@ -95503,13 +96806,13 @@ static bool pw_print(struct dvm *vm, dvm_ref self,
   const char *sig = builtin_sig();
   char *text = pw_text_of(vm, args, nargs, sig);
   if (!text) return false;                      /* toString() threw */
-  const bool ln = !strcmp(n, "println");
+  const bool ln = dvm_streq(n,"println");
   const bool ok = pw_emit(vm, self, text, strlen(text)) &&
                   (!ln || pw_emit(vm, self, "\n", 1));
   free(text);
   if (!ok) return false;
   if (ln && rt_get_int(vm, self, "autoFlush")) (void)pw_flush_target(vm, self);
-  if (!strcmp(n, "append")) RETL(self);
+  if (dvm_streq(n,"append")) RETL(self);
   RETV();
 }
 
@@ -95779,6 +97082,13 @@ static const struct rt_method rt_x509_certificate_full[] = {
   M("getNotAfter", "()Ljava/util/Date;", x509_getNotBefore),
   M("checkValidity", "()V", x509_checkValidity),
   M("checkValidity", "(Ljava/util/Date;)V", x509_checkValidity),
+  M("verify", "(Ljava/security/PublicKey;)V", x509_verify),
+  M("verify", "(Ljava/security/PublicKey;Ljava/lang/String;)V", x509_verify),
+  M("getKeyUsage", "()[Z", x509_getKeyUsage),
+  M("getBasicConstraints", "()I", x509_getBasicConstraints),
+  M("getExtensionValue", "(Ljava/lang/String;)[B", x509_getExtensionValue),
+  M("getExtendedKeyUsage", "()Ljava/util/List;", x509_getExtendedKeyUsage),
+  M("getSigAlgName", "()Ljava/lang/String;", x509_getSigAlgName),
   M("getType", "()Ljava/lang/String;", x509_getType),
   M("getVersion", "()I", x509_getVersion),
   M("equals", "(Ljava/lang/Object;)Z", x509_equals),
@@ -95884,12 +97194,12 @@ static bool ssl_result_field(struct dvm *vm, dvm_ref self, const union dvm_value
   (void)args;
   (void)nargs;
   const char *name = builtin_name();
-  if (!strcmp(name, "getStatus")) {
+  if (dvm_streq(name,"getStatus")) {
     (void)(dvm_get_field)(vm, self, "status", "Ljavax/net/ssl/SSLEngineResult$Status;", out);
-  } else if (!strcmp(name, "getHandshakeStatus")) {
+  } else if (dvm_streq(name,"getHandshakeStatus")) {
     (void)(dvm_get_field)(vm, self, "handshakeStatus", "Ljavax/net/ssl/SSLEngineResult$HandshakeStatus;", out);
   } else {
-    (void)(dvm_get_field)(vm, self, !strcmp(name, "bytesConsumed") ? "bytesConsumed" : "bytesProduced", "I", out);
+    (void)(dvm_get_field)(vm, self, dvm_streq(name,"bytesConsumed") ? "bytesConsumed" : "bytesProduced", "I", out);
   }
   return true;
 }
@@ -96475,7 +97785,7 @@ static bool velocity_clear(struct dvm *vm, dvm_ref self, const union dvm_value *
   bool pooled=v->pooled;
   velocity_reset(v);
   v->pooled=pooled;
-  if (!strcmp(builtin_name(),"recycle")) {
+  if (builtin_is("recycle")) {
     if (pooled) {
       dvm__throw(vm,"java/lang/IllegalStateException","VelocityTracker already in pool");
       return false;
@@ -96595,7 +97905,7 @@ static bool velocity_get(struct dvm *vm, dvm_ref self, const union dvm_value *ar
   }
   int id=nargs?ARG(0).i:v->active;
   if (id==-1) id=v->active;
-  out->f=id<0 || id>31 ? 0 : !strcmp(builtin_name(),"getYVelocity") ? v->pointers[id].vy : v->pointers[id].vx;
+  out->f=id<0 || id>31 ? 0 : builtin_is("getYVelocity") ? v->pointers[id].vy : v->pointers[id].vx;
   return true;
 }
 static const struct rt_method rt_velocity[]= {
@@ -97547,6 +98857,105 @@ static const struct rt_method rt_view_manager[] = {
   { "removeView", "(Landroid/view/View;)V", NULL, DEX_ACC_PUBLIC | DEX_ACC_ABSTRACT }, M_END
 };
 
+/* MotionEvent.AXIS_* symbolic names (InputEventLabels' AXES table).  The
+ * generic axes AXIS_GENERIC_1..16 are 32..47. */
+static const char *const motion_axis_names[] = {
+  "X", "Y", "PRESSURE", "SIZE", "TOUCH_MAJOR", "TOUCH_MINOR", "TOOL_MAJOR",
+  "TOOL_MINOR", "ORIENTATION", "VSCROLL", "HSCROLL", "Z", "RX", "RY", "RZ",
+  "HAT_X", "HAT_Y", "LTRIGGER", "RTRIGGER", "THROTTLE", "RUDDER", "WHEEL",
+  "GAS", "BRAKE", "DISTANCE", "TILT", "SCROLL", "RELATIVE_X", "RELATIVE_Y"
+};
+
+/* The name of an axis without the AXIS_ prefix, or NULL for an unnamed one. */
+static const char *motion_axis_label(int axis, char *generic, size_t size)
+{
+  if (axis >= 0 && axis < (int)(sizeof motion_axis_names / sizeof *motion_axis_names))
+    return motion_axis_names[axis];
+  if (axis >= 32 && axis <= 47) {
+    snprintf(generic, size, "GENERIC_%d", axis - 31);
+    return generic;
+  }
+  return NULL;
+}
+
+/* static String MotionEvent.axisToString(int): "AXIS_X" for a named axis,
+ * the decimal number for any other. */
+static bool motion_axis_to_string(struct dvm *vm, dvm_ref self,
+                                  const union dvm_value *args, int nargs,
+                                  union dvm_value *out)
+{
+  (void)self;
+  (void)nargs;
+  char generic[16], text[48];
+  const char *label = motion_axis_label(ARG(0).i, generic, sizeof generic);
+  if (label) snprintf(text, sizeof text, "AXIS_%s", label);
+  else snprintf(text, sizeof text, "%d", ARG(0).i);
+  RETL(dvm_new_string(vm, text));
+}
+
+/* static int MotionEvent.axisFromString(String): the axis a symbolic name
+ * ("AXIS_X") stands for.  A name that is not a symbol is read as a decimal
+ * number (Integer.parseInt), and anything unreadable is -1. */
+static bool motion_axis_from_string(struct dvm *vm, dvm_ref self,
+                                    const union dvm_value *args, int nargs,
+                                    union dvm_value *out)
+{
+  (void)self;
+  (void)nargs;
+  const char *name = ARG(0).l ? dvm_string_utf8(vm, ARG(0).l) : NULL;
+  if (!name) {
+    dvm__throw(vm, "java/lang/IllegalArgumentException", "symbolicName must not be null");
+    return false;
+  }
+  if (!strncmp(name, "AXIS_", 5)) {
+    const char *label = name + 5;
+    char generic[16];
+    for (int axis = 0; axis <= 47; ++axis) {
+      const char *known = motion_axis_label(axis, generic, sizeof generic);
+      if (known && !strcmp(known, label)) RETI(axis);
+    }
+  }
+  const char *digits = name + (*name == '-' || *name == '+');
+  if (!*digits) RETI(-1);
+  int64_t value = 0;
+  for (const char *c = digits; *c; ++c) {
+    if (*c < '0' || *c > '9') RETI(-1);
+    value = value * 10 + (*c - '0');
+    if (value > 2147483648LL) RETI(-1);
+  }
+  if (*name == '-') value = -value;
+  else if (value > INT32_MAX) RETI(-1);
+  RETI((int32_t)value);
+}
+
+static const struct rt_method rt_motion_axes[] = {
+  SM("axisToString", "(I)Ljava/lang/String;", motion_axis_to_string),
+  SM("axisFromString", "(Ljava/lang/String;)I", motion_axis_from_string),
+  M_END
+};
+
+/* CdmaCellLocation.convertQuartSecToDecDegrees(int): CDMA reports a position
+ * in quarter-seconds; a value outside +-2592000 (+-180 degrees) is rejected. */
+static bool cdma_quart_sec_to_degrees(struct dvm *vm, dvm_ref self,
+                                      const union dvm_value *args, int nargs,
+                                      union dvm_value *out)
+{
+  (void)self;
+  (void)nargs;
+  const int32_t quarter_seconds = ARG(0).i;
+  if (quarter_seconds < -2592000 || quarter_seconds > 2592000) {
+    dvm__throw(vm, "java/lang/IllegalArgumentException",
+               "Invalid coordiante value:%d", quarter_seconds);
+    return false;
+  }
+  RETD((double)quarter_seconds / (3600 * 4));
+}
+
+static const struct rt_method rt_cdma_cell_location[] = {
+  SM("convertQuartSecToDecDegrees", "(I)D", cdma_quart_sec_to_degrees),
+  M_END
+};
+
 static const struct rt_method rt_motion[]= {
   M("getAxisValue","(I)F",motion_axis),M("getAxisValue","(II)F",motion_axis),
   M("getPressure","()F",motion_pressure),M("getPressure","(I)F",motion_pressure),
@@ -97761,9 +99170,9 @@ static bool cow_read(struct dvm *vm,dvm_ref self,const union dvm_value *args,int
   dvm_ref array=cow_array(vm,self);
   uint32_t n=dvm_array_length(vm,array);
   const char *name=builtin_name();
-  if(!strcmp(name,"size")) RETI((int32_t)n);
-  if(!strcmp(name,"isEmpty")) RETI(!n);
-  if(!strcmp(name,"get")) {
+  if(dvm_streq(name,"size")) RETI((int32_t)n);
+  if(dvm_streq(name,"isEmpty")) RETI(!n);
+  if(dvm_streq(name,"get")) {
     if(args[0].i<0 || (uint32_t)args[0].i>=n) {
       dvm__throw(vm,"java/lang/ArrayIndexOutOfBoundsException","index %d",args[0].i);
       return false;
@@ -97772,7 +99181,7 @@ static bool cow_read(struct dvm *vm,dvm_ref self,const union dvm_value *args,int
   }
   int32_t index=-1;
   if(!cow_find(vm,array,args[0].l,&index)) return false;
-  if(!strcmp(name,"contains")) RETI(index>=0);
+  if(dvm_streq(name,"contains")) RETI(index>=0);
   RETI(index);
 }
 static bool cow_to_array(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
@@ -97807,8 +99216,8 @@ static bool cow_to_array(struct dvm *vm,dvm_ref self,const union dvm_value *args
 static bool cow_mutate(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   const char *name=builtin_name(),*sig=builtin_sig();
-  bool clear=!strcmp(name,"clear"),set=!strcmp(name,"set"),remove=!strcmp(name,"remove");
-  bool absent=!strcmp(name,"addIfAbsent"),object_remove=remove && sig[1]=='L';
+  bool clear=dvm_streq(name,"clear"),set=dvm_streq(name,"set"),remove=dvm_streq(name,"remove");
+  bool absent=dvm_streq(name,"addIfAbsent"),object_remove=remove && sig[1]=='L';
   dvm_ref observed=0;
   int32_t observed_index=-1;
   if(absent || object_remove) {
@@ -97938,11 +99347,11 @@ static bool cow_iter_read(struct dvm *vm,dvm_ref self,const union dvm_value *arg
   (dvm_get_field)(vm,self,"snapshot","[Ljava/lang/Object;",&array);
   int32_t cursor=rt_get_int(vm,self,"cursor"),n=(int32_t)dvm_array_length(vm,array.l);
   const char *name=builtin_name();
-  if(!strcmp(name,"hasNext")) RETI(cursor<n);
-  if(!strcmp(name,"hasPrevious")) RETI(cursor>0);
-  if(!strcmp(name,"nextIndex")) RETI(cursor);
-  if(!strcmp(name,"previousIndex")) RETI(cursor-1);
-  bool previous=!strcmp(name,"previous");
+  if(dvm_streq(name,"hasNext")) RETI(cursor<n);
+  if(dvm_streq(name,"hasPrevious")) RETI(cursor>0);
+  if(dvm_streq(name,"nextIndex")) RETI(cursor);
+  if(dvm_streq(name,"previousIndex")) RETI(cursor-1);
+  bool previous=dvm_streq(name,"previous");
   int32_t index=previous ? cursor-1 : cursor;
   if(index<0 || index>=n) {
     dvm__throw(vm,"java/util/NoSuchElementException",NULL);
@@ -97963,8 +99372,8 @@ static bool cow_iter_modify(struct dvm *vm,dvm_ref self,const union dvm_value *a
 static bool cow_bulk(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   const char *name=builtin_name();
-  bool indexed=nargs==2,add=!strncmp(name,"addAll",6),absent=!strcmp(name,"addAllAbsent");
-  bool contains=!strcmp(name,"containsAll"),retain=!strcmp(name,"retainAll");
+  bool indexed=nargs==2,add=!strncmp(name,"addAll",6),absent=dvm_streq(name,"addAllAbsent");
+  bool contains=dvm_streq(name,"containsAll"),retain=dvm_streq(name,"retainAll");
   dvm_ref other=args[indexed ? 1 : 0].l;
   if(!other) {
     dvm__throw(vm,"java/lang/NullPointerException","collection");
@@ -98071,7 +99480,7 @@ static bool cow_value(struct dvm *vm,dvm_ref self,const union dvm_value *args,in
   (void)nargs;
   dvm_ref array=cow_array(vm,self);
   uint32_t count=dvm_array_length(vm,array);
-  if(!strcmp(builtin_name(),"clone")) {
+  if(builtin_is("clone")) {
     union dvm_value cloned= {0};
     if(!o_clone(vm,self,NULL,0,&cloned)) return false;
     dvm_ref copy=cloned.l;
@@ -98083,7 +99492,7 @@ static bool cow_value(struct dvm *vm,dvm_ref self,const union dvm_value *args,in
     cow_publish(vm,copy,array);
     RETL(copy);
   }
-  if(!strcmp(builtin_name(),"hashCode")) {
+  if(builtin_is("hashCode")) {
     uint32_t hash=1;
     for(uint32_t i=0; i<count; ++i) {
       uint32_t part=0;
@@ -98153,7 +99562,6 @@ static const char *const rt_iface_runnable_scheduled[]= {"Ljava/util/concurrent/
 #include "dvm_extras_java.h"
 #ifdef _WIN32
 #include "dvm_vpn_windows.h"
-#include "dvm_local_socket_windows.h"
 #endif
 #include "dvm_extras_view.h"
 #include "dvm_extras_gfx.h"
@@ -98462,6 +99870,7 @@ static const struct rt_extra rt_extras[] = {
   { "Landroid/os/Process;", rt_x_process_more },
   { "Landroid/system/Os;", rt_x_os_more },
   { "Landroid/os/UserManager;", rt_x_user_manager },
+  { "Landroid/view/MotionEvent;", rt_motion_axes },
   { "Landroid/telephony/TelephonyManager;", rt_x_telephony },
   { "Landroid/telephony/SubscriptionManager;", rt_x_subscription_more },
   { "Landroid/net/NetworkInfo;", rt_x_network_info_more },
@@ -98708,6 +100117,17 @@ static const struct rt_class rt_classes[] = {
   },
   { "Landroid/view/InputEvent;", "Ljava/lang/Object;", NULL, NULL, NULL },
   { "Landroid/view/MotionEvent;", "Landroid/view/InputEvent;", rt_motion, rt_motion_fields, NULL },
+  { "Landroid/telephony/cdma/CdmaCellLocation;", "Landroid/telephony/CellLocation;",
+    rt_cdma_cell_location, NULL, NULL },
+  { "Landroid/media/MediaDrm;", "Ljava/lang/Object;", rt_media_drm, rt_media_drm_fields, NULL },
+  { "Landroid/media/MediaDrm$ProvisionRequest;", "Ljava/lang/Object;", rt_drm_request, rt_drm_request_fields, NULL },
+  { "Landroid/media/MediaDrm$KeyRequest;", "Ljava/lang/Object;", rt_drm_request, rt_drm_request_fields, NULL },
+  { "Landroid/media/MediaDrm$CryptoSession;", "Ljava/lang/Object;", rt_drm_crypto_session, rt_drm_crypto_session_fields, NULL },
+  { "Landroid/media/MediaDrmException;", "Ljava/lang/Exception;", NULL, NULL, NULL },
+  { "Landroid/media/NotProvisionedException;", "Landroid/media/MediaDrmException;", NULL, NULL, NULL },
+  { "Landroid/media/ResourceBusyException;", "Landroid/media/MediaDrmException;", NULL, NULL, NULL },
+  { "Landroid/media/UnsupportedSchemeException;", "Landroid/media/MediaDrmException;", NULL, NULL, NULL },
+  { "Landroid/media/DeniedByServerException;", "Landroid/media/MediaDrmException;", NULL, NULL, NULL },
   { "Landroid/opengl/GLSurfaceView;", "Landroid/view/SurfaceView;", rt_glview, rt_glview_fields, NULL },
   { "Landroid/opengl/GLSurfaceView$Renderer;", "Ljava/lang/Object;", NULL, NULL, NULL },
   { "Ljavax/microedition/khronos/opengles/GL10;", "Ljava/lang/Object;", rt_gl10, NULL, NULL },
@@ -99476,6 +100896,7 @@ static const struct rt_class rt_classes[] = {
   { "Llunaria/AddAccountDone;", "Ljava/lang/Object;", rt_add_account_done, rt_add_account_done_fields, rt_iface_account_callback },
   { "Lcom/android/settings/accounts/AddAccountSettings;", "Landroid/app/Activity;", rt_add_account_activity, NULL, NULL },
   { "Llunaria/AccountBinding;", "Ljava/lang/Object;", rt_account_binding, rt_account_binding_fields, rt_iface_service_connection },
+  { "Llunaria/AccountDispatch;", "Ljava/lang/Object;", rt_account_dispatch, rt_account_dispatch_fields, rt_iface_runnable },
   { .desc="Landroid/accounts/AccountAuthenticatorResponse;", .super="Ljava/lang/Object;", .methods=rt_account_response,
     .fields=rt_account_response_fields, .ifaces=rt_iface_parcelable, .sfields=rt_account_response_sfields
   },
@@ -99547,7 +100968,7 @@ static const struct rt_class rt_classes[] = {
   },
   { "Landroid/content/ContentUris;", "Ljava/lang/Object;", rt_content_uris, NULL, NULL },
   { "Landroid/net/Uri;", "Ljava/lang/Object;", rt_uri, rt_uri_fields,
-    rt_iface_parcelable, rt_uri_sfields
+    rt_uri_ifaces, rt_uri_sfields
   },
   { "Landroid/net/Uri$Builder;", "Ljava/lang/Object;",
     rt_uri_builder, rt_uri_builder_fields, NULL
@@ -100091,7 +101512,7 @@ static const struct rt_class rt_classes[] = {
     rt_conn_fields, NULL
   },
   { "Ljava/net/HttpURLConnection;", "Ljava/net/URLConnection;",
-    rt_url_connection, NULL, NULL
+    rt_url_connection, rt_http_conn_fields, NULL
   },
   { "Ljava/net/JarURLConnection;", "Ljava/net/URLConnection;",
     rt_jar_connection, rt_jar_connection_fields, NULL
@@ -100234,6 +101655,7 @@ static const struct rt_class rt_classes[] = {
   { "Ljava/text/FieldPosition;", "Ljava/lang/Object;", rt_field_position,
     rt_field_position_fields, NULL
   },
+  { "Ljava/text/BreakIterator;", "Ljava/lang/Object;", rt_break_methods, rt_break_fields, NULL },
   { "Ljava/text/Normalizer;", "Ljava/lang/Object;", rt_normalizer, NULL, NULL },
   { "Ljava/util/Vector;", "Ljava/util/AbstractList;", rt_vector,
     rt_vector_fields, rt_vector_ifaces
@@ -100382,6 +101804,9 @@ static const struct rt_class rt_classes[] = {
   { "Ljava/nio/FloatBuffer;", "Ljava/nio/Buffer;", rt_floatbuffer,
     rt_bytes_stream_fields, NULL
   },
+  { "Ljava/nio/IntBuffer;", "Ljava/nio/Buffer;", rt_IntBuffer, rt_IntBuffer_fields, NULL },
+  { "Ljava/nio/LongBuffer;", "Ljava/nio/Buffer;", rt_LongBuffer, rt_LongBuffer_fields, NULL },
+  { "Ljava/nio/DoubleBuffer;", "Ljava/nio/Buffer;", rt_DoubleBuffer, rt_DoubleBuffer_fields, NULL },
   { "Ljava/nio/ByteOrder;", "Ljava/lang/Object;", rt_byteorder,
     rt_byteorder_fields, NULL, rt_byteorder_sfields
   },
@@ -101062,6 +102487,8 @@ static const struct rt_class rt_classes[] = {
     rt_component_fields, NULL
   },
   { "Landroid/util/Pair;", "Ljava/lang/Object;", rt_pair, rt_pair_fields, NULL },
+  { "Landroid/util/FloatProperty;", "Landroid/util/Property;", rt_float_property, NULL, NULL },
+  { "Landroid/util/IntProperty;", "Landroid/util/Property;", rt_int_property, NULL, NULL },
   { "Landroid/content/IntentFilter;", "Ljava/lang/Object;", rt_intent_filter,
     rt_intent_filter_fields, NULL
   },
@@ -101587,6 +103014,8 @@ static const struct rt_class rt_classes[] = {
   { "Landroid/app/KeyguardManager;", "Ljava/lang/Object;", rt_keyguard_manager, NULL, NULL },
   { "Landroid/app/admin/DevicePolicyManager;", "Ljava/lang/Object;", rt_device_policy_manager, NULL, NULL },
   { "Landroid/app/usage/UsageStatsManager;", "Ljava/lang/Object;", rt_usage_stats_manager, NULL, NULL },
+  { "Landroid/app/usage/UsageEvents;", "Ljava/lang/Object;", rt_usage_events, NULL, NULL },
+  { "Landroid/app/usage/UsageEvents$Event;", "Ljava/lang/Object;", rt_usage_event, NULL, NULL },
   { "Landroid/content/RestrictionsManager;", "Ljava/lang/Object;", rt_restrictions_manager, NULL, NULL },
   { "Landroid/content/pm/ShortcutManager;", "Ljava/lang/Object;", rt_shortcut_manager,
     rt_shortcut_manager_fields, NULL },
@@ -101608,6 +103037,9 @@ static const struct rt_class rt_classes[] = {
     rt_subscriptions_listener, NULL, NULL
   },
   { "Landroid/os/RemoteException;", "Ljava/lang/Exception;", rt_throwable_ctors, NULL, NULL },
+  { "Landroid/accounts/AccountsException;", "Ljava/lang/Exception;", rt_throwable_ctors, NULL, NULL },
+  { "Landroid/accounts/AuthenticatorException;", "Landroid/accounts/AccountsException;", rt_throwable_ctors, NULL, NULL },
+  { "Landroid/accounts/OperationCanceledException;", "Landroid/accounts/AccountsException;", rt_throwable_ctors, NULL, NULL },
   { "Landroid/content/pm/ConfigurationInfo;", "Ljava/lang/Object;",
     rt_configuration_info, rt_configuration_info_fields, NULL
   },
@@ -101676,6 +103108,12 @@ static const struct rt_class rt_classes[] = {
   },
   { "Landroid/widget/NumberPicker;", "Landroid/widget/LinearLayout;", rt_number_picker,
     rt_number_picker_fields, NULL
+  },
+  { "Landroid/window/SplashScreen;", "Ljava/lang/Object;", rt_splash_screen,
+    rt_splash_screen_fields, NULL
+  },
+  { .desc="Landroid/window/SplashScreen$OnExitAnimationListener;", .super="Ljava/lang/Object;",
+    .methods=rt_splash_exit_listener, .is_interface=true
   },
   { "Landroid/app/FragmentManager;", "Ljava/lang/Object;", rt_fragment_manager,
     rt_fragment_manager_fields, NULL

@@ -207,13 +207,12 @@ void arm_set_parallel_engines(bool on);
  * getenv — so a released store of the value before the key, and an acquired
  * load of the key before the value, is the whole of the synchronisation.  It
  * is also plain C apart from the atomics. */
-#define LUNARIA_ENV_CACHE_SLOTS 512u   /* power of two, ~40 distinct literals */
+#define LUNARIA_ENV_CACHE_SLOTS 4096u  /* power of two; ~340 distinct names, each literal address is a key, so keep the table sparse (one probe) */
 inline std::atomic<const void *> g_env_key[LUNARIA_ENV_CACHE_SLOTS];
 inline std::atomic<const char *> g_env_val[LUNARIA_ENV_CACHE_SLOTS];
-/* Bumped by lunaria_env_invalidate() so a cached miss cannot outlive our own
- * setenv().  Compared, not cleared: clearing would race the readers. */
-inline std::atomic<unsigned> g_env_generation{1};
-inline std::atomic<unsigned> g_env_slot_gen[LUNARIA_ENV_CACHE_SLOTS];
+/* Set once per slot: 0 = not read yet, 1 = value stored. The environment does
+ * not change after startup, so a slot is never refilled. */
+inline std::atomic<unsigned char> g_env_filled[LUNARIA_ENV_CACHE_SLOTS];
 /* Scope guard for the ARM execution lock (src/arm.c).  The lock itself is
  * common C; this is only the C++ convenience for holding it across a block. */
 namespace {
@@ -266,7 +265,6 @@ struct ArmLockDropped {
 }  // namespace
 
 inline const char *lunaria_env(const char *lit) {
-  const unsigned gen = g_env_generation.load(std::memory_order_relaxed);
   /* The key is an address, and the addresses of distinct literals differ in
    * their low bits far more than in their high ones. */
   unsigned h = (unsigned)(((uintptr_t)lit >> 4) * 2654435761u);
@@ -284,22 +282,23 @@ inline const char *lunaria_env(const char *lit) {
           expected != (const void *)lit)
         continue;                           /* somebody else took it */
     }
-    /* The slot is ours (or already was).  A generation that does not match
-     * means "not filled yet" and "filled before an invalidate" alike, and
-     * both are answered the same way. */
-    if (g_env_slot_gen[i].load(std::memory_order_acquire) == gen)
+    if (g_env_filled[i].load(std::memory_order_acquire))
       return g_env_val[i].load(std::memory_order_relaxed);
-    const char *v = getenv(lit);
+    const char *v = getenv(lit);   /* two racers store the same value */
     g_env_val[i].store(v, std::memory_order_relaxed);
-    g_env_slot_gen[i].store(gen, std::memory_order_release);
+    g_env_filled[i].store(1, std::memory_order_release);
     return v;
   }
   return getenv(lit);                             /* table full: still right */
 }
-// Call after any setenv() we perform ourselves.
-inline void lunaria_env_invalidate(void) {
-  g_env_generation.fetch_add(1u, std::memory_order_relaxed);
-}
+
+/* A literal name is looked up once per call site: the answer is a function-local
+ * static, so a hot path pays one load and one branch, never a probe. The
+ * environment does not change after startup; lunaria_env() above stays for the
+ * few callers that walk a table of names. */
+#define LUNARIA_ENV(lit) ([]() -> const char * {                 \
+    static const char *const lunaria_env_v = lunaria_env(lit);   \
+    return lunaria_env_v; }())
 
 // Virtual address layout (32-bit guest VA; A64 relocates tramp/stack).
 constexpr uint32_t HEAP_BASE     = 0x50000000u;
@@ -462,6 +461,22 @@ inline size_t a64_mapped_span(GuestVA va) {
   return (size_t)(m->hi - va);
 }
 
+/* True when [va, va+len) is mapped.  A range inside one mapping that this
+ * thread already looked up is answered from the per-thread cache, which only
+ * an unmap invalidates (an insert or mprotect never unmaps a byte), so the
+ * mmap/mprotect traffic of a heap allocator does not push every host-side
+ * access to a high address through the reader lock.  Anything else -- a range
+ * that crosses mappings, or a first look -- takes the exact path. */
+inline bool a64_mapped_len(GuestVA va, size_t len) {
+  const GuestVA a = a64_mapping_va(va);
+  const uint64_t gen = g_a64_unmap_gen.load(std::memory_order_acquire);
+  for (const A64RangeCache &c : t_a64_cache)
+    if (gen == c.gen && a >= c.lo && a < c.hi && len <= (size_t)(c.hi - a))
+      return true;
+  if (!a64_mapped(va)) return false;
+  return a64_mapped_span(va) >= len;
+}
+
 /* True when every byte in [va, va+len) has the requested guest permission.
  * The host reserves the whole A64 arena, so host pointer validity is not a
  * substitute for the guest's mmap table.  Walk adjacent entries as Linux
@@ -483,7 +498,7 @@ inline int a64_access_fault(GuestVA va, size_t len, bool write, GuestVA *fault) 
 /* LUNARIA_A64_VMA_TRACE=<hex lo>-<hex hi>: report every insert/remove of a guest mapping that overlaps the
  * range, with the prot, to learn where a region a thread is running in came from or went. */
 inline void a64_vma_trace(const char *what, GuestVA lo, GuestVA hi, uint32_t prot) {
-  static const char *spec = lunaria_env("LUNARIA_A64_VMA_TRACE");
+  static const char *spec = LUNARIA_ENV("LUNARIA_A64_VMA_TRACE");
   if (!spec) return;
   unsigned long long a = 0, b = 0;
   if (sscanf(spec, "%llx-%llx", &a, &b) != 2 || hi <= a || lo >= b) return;
@@ -678,12 +693,14 @@ inline int a64_map_set_prot(GuestVA lo, GuestVA hi, uint32_t prot, bool *code_ch
   lo = a64_mapping_va(lo);
   hi = a64_mapping_va(hi - 1) + 1;
   std::unique_lock<std::shared_mutex> lk(g_a64_maps_mu);
+  bool changed = false;
   for (GuestVA cursor = lo; cursor < hi;) {
     const A64Mapping *m = a64_find_locked(cursor);
     if (!m) {
       errno = ENOMEM;
       return -1;
     }
+    changed |= m->prot != prot;
     cursor = std::min(hi, m->hi);
   }
   if (!a64_is_guest_va(lo)) {
@@ -691,11 +708,12 @@ inline int a64_map_set_prot(GuestVA lo, GuestVA hi, uint32_t prot, bool *code_ch
                              prot, a64_host_page_size(), luna_os_protect))
       return -1;
   }
+  if (!changed) return 0;
   for (size_t i = a64_first_ending_above(lo); i < g_a64_maps.size(); ++i) {
     A64Mapping &m = g_a64_maps[i];
     if (m.lo >= hi) break;
     if (m.hi <= lo || m.prot == prot) continue;
-    *code_changed |= ((m.prot ^ prot) & 4u) != 0;
+    *code_changed |= ((m.prot | prot) & LUNA_PROT_EXEC) != 0;
     GuestVA clo = std::max(m.lo, lo), chi = std::min(m.hi, hi);
     if (m.lo == clo && m.hi == chi) {
       m.prot = prot;
@@ -783,10 +801,12 @@ inline bool a64_va_usable(void *p, uint64_t len) {
   return true;
 }
 
-/* The highest gap of at least `len` bytes between the top of the mmap area and its floor, as Linux's top-down
+/* The mmap area lies below the image window (and so below the main stack, which is the window's top): the kernel
+ * puts the stack above every mapping, and a reader walking /proc/self/maps up to the stack must see them all.
+ * The highest gap of at least `len` bytes between the top of the mmap area and its floor, as Linux's top-down
  * allocator picks it (vm_unmapped_area): an address freed by munmap is found again here. 0 if there is none. */
-inline GuestVA a64_topdown_gap(uint64_t len, GuestVA kTop = 0x7f00000000ull,
-                               GuestVA kFloor = 0x7200000000ull) {
+inline GuestVA a64_topdown_gap(uint64_t len, GuestVA kTop = 0x6f00000000ull,
+                               GuestVA kFloor = 0x5000000000ull) {
   len = (len + 0xffffull) & ~0xffffull;
   std::shared_lock<std::shared_mutex> lk(g_a64_maps_mu);
   GuestVA cur = kTop;
@@ -986,6 +1006,7 @@ inline GuestVA a64_va_mmap_file(GuestVA hint, uint64_t len, uint32_t prot,
       !(hint & 4095ull) && hint + len <= 0x0010000000000000ull)
     want = (void *)hint;
   const bool shared = (map_flags & LUNA_MAP_SHARED) != 0;
+  if (!want && !fixed) want = (void *)a64_topdown_gap(len);
   /* Retain the backing before mmap can replace an existing range. The
    * mapping must remain reproducible after the guest closes its fd. */
   const int backing = shared ? luna_fd_dup(fd, 0, 1) : -1;
@@ -1236,7 +1257,7 @@ inline uint32_t mmap_free_take(uint32_t len) {
                     ~(uint64_t)(MMAP_ALIGN - 1u);
     if (next >= it->hi) g_mmap_freelist.erase(it);
     else it->lo = (uint32_t)next;
-    if (lunaria_env("LUNARIA_TRACE_MMAP"))
+    if (LUNARIA_ENV("LUNARIA_TRACE_MMAP"))
       fprintf(stderr, "[mmap] reuse %08x len=%u (%zu free ranges left)\n",
               addr, len, g_mmap_freelist.size());
     return addr;
@@ -1545,6 +1566,9 @@ inline constexpr uint32_t MISC_PROGNAME_MAX = 0x100u;
 inline uint32_t misc_athermal(void)    {
   return MISC_DATA + 0x1E0u;
 }
+inline uint32_t misc_locale_name(bool utf8) {
+  return MISC_DATA + (utf8 ? 0x1F4u : 0x1F0u);
+}
 // glGetString/eglQueryString ring (8 × 8 KiB) — see stash_gl_c_string().
 inline uint32_t GL_STR_RING_BASE = 0x41020000u;
 constexpr uint32_t GL_STR_RING_SLOTS = 8u;
@@ -1670,7 +1694,10 @@ inline void guest_va_layout_arm64(void) {
   STACK_BASE        = 0x0A100000u;
   STACK_SIZE        = 0x03000000u; /* 48 MiB */
   /* CB_MAX_SLOTS concurrent stacks x 1 MiB = 16 MiB. */
-  CB_STACK_BASE     = 0x0D100000u; /* .. 0x0E100000 */
+  /* The callback windows are the stacks the guest's threads run on, the main thread's among them, and
+   * they end the window: the main stack is the highest mapping of the process, as the kernel places it
+   * (everything else, mmap area and package APKs included, is at a lower address). */
+  CB_STACK_BASE     = 0xFF000000u; /* .. 0x100000000 */
   g_cb_slots        = CB_MAX_SLOTS;
   SENTINEL_ADDR     = 0x0E200000u; /* must not alias CB nest stacks */
   /* 0x0E300000: FAST_SYNC64_PAGE (arm_exec.cpp), 8 KiB of stubs. */
@@ -1684,7 +1711,7 @@ inline void guest_va_layout_arm64(void) {
   g_mmap_next       = MMAP_BASE;
   // Guest mmap now lives in the real 64-bit address space, so the image window only has to hold code.
   luna_os_setenv("LUNARIA_MMAP2_BASE", "0xF0000000", 0);
-  lunaria_env_invalidate();
+  luna_os_setenv("LUNARIA_MMAP2_END", "0xFF000000", 0);
   fprintf(stderr, "[mem] a64 VA: tramp=%08x stack=%08x mmap=[%08x,%08x) "
                   "heap=%08x\n",
           TRAMP_BASE, STACK_BASE, MMAP_BASE, MMAP_END, HEAP_BASE);

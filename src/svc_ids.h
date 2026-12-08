@@ -1468,6 +1468,8 @@ enum SvcId : uint32_t {
   SVC_ATHERMAL_RELEASE,
   SVC_ATHERMAL_STATUS,
   SVC_ATHERMAL_HEADROOM,
+  SVC_ATHERMAL_REGISTER,
+  SVC_ATHERMAL_UNREGISTER,
   SVC_CPP_NEW,
   SVC_Z_GET_CRC_TABLE,
   SVC_ALPHASORT,
@@ -2117,6 +2119,45 @@ enum SvcId : uint32_t {
   SVC_INOTIFY_ADD_WATCH,
   SVC_INOTIFY_RM_WATCH,
   SVC_SETBUF,
+  SVC_EXIT_GROUP,
+  /* sched_getcpu answered 0 for every thread, so per-CPU sharding in a guest
+   * allocator or job system put all threads on one shard. perror() wrote nothing
+   * (the message never reached the log). syslog/openlog/closelog are the device's
+   * log socket, which an app has no use for but must not report as an error;
+   * sync() flushes the host file system the guest's /data lives on. */
+  SVC_SCHED_GETCPU,
+  SVC_SYNC,
+  SVC_PERROR,
+  SVC_SYSLOG_NOP,
+  SVC_SYSLOG,
+  /* lunaria_gl_call(svc, a0..a5): run one SVC now, with the guest's arguments
+   * shifted down a slot -- the guest's queued GL calls (lib/gl_batch.h) use it
+   * for the call they cannot queue.  lunaria_gl_flush(): nothing but the replay
+   * every SVC begins with. */
+  SVC_LUNA_GL_CALL,
+  SVC_LUNA_GL_FLUSH,
+  /* FNkShopManager::ParseTargetRewardGroupRewards's "is this (type, string)
+   * already in the array" scan, run on the host.  The guest runs it one
+   * Stricmp call per element, thousands of elements per call, 15,000 calls
+   * while the game's tables load. */
+  SVC_UE_REWARD_ARRAY_FIND,
+  /* The descent of a std::map<FString, T> insertion (FNkRewardInfo and
+   * FNkRewardInfoGroup in the game's info tables): one Stricmp call per tree
+   * level, run on the host as a single walk. */
+  SVC_UE_TREE_FSTRING_FIND,
+  /* LUNARIA_SLEEP_DROP_NOTICES: FNkSleepModeManager::Tick records the manager,
+   * FNkSystemMessageManager::AddSystemMessage returns at once while it sleeps. */
+  SVC_UE_SLEEP_MGR_CAPTURE,
+  SVC_UE_SYSMSG_SLEEP_DROP,
+  /* FPackageName::InternalFilenameToLongPackageName's walk over the mount
+   * roots ("does the file name start with this root", case-insensitive),
+   * run on the host: it runs once per file of every pak the game mounts. */
+  SVC_UE_MOUNT_ROOT_SCAN,
+  /* Host optimization for PAK mount notifications. See ue_newfile_may_matter(). */
+  SVC_UE_NEWFILE_SKIP,
+  SVC_UE_KNOWNMISSING_NOTE,
+  SVC_UE_TCHAR_TO_UTF8,
+  SVC_UE_MULTIFIND_CHAIN,
   SVC_TRAMP_TOTAL,
 };
 

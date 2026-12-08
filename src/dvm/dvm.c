@@ -562,9 +562,9 @@ dvm_ref dvm__intern(struct dvm *vm, const char *utf8)
 
 static struct dvm_class *class_lookup(struct dvm *vm, const char *desc)
 {
-  uint32_t h = dvm_str_hash(desc) % DVM_CLASS_HASH;
-  for (struct dvm_class *c = vm->class_hash[h]; c; c = c->hash_next)
-    if (!strcmp(c->desc, desc)) return c;
+  const uint32_t full = dvm_str_hash(desc);
+  for (struct dvm_class *c = vm->class_hash[full % DVM_CLASS_HASH]; c; c = c->hash_next)
+    if (c->desc_hash == full && dvm_streq(c->desc, desc)) return c;
   return NULL;
 }
 
@@ -594,7 +594,8 @@ static struct dvm_class *class_register(struct dvm *vm, const char *desc)
     return NULL;
   }
 
-  uint32_t h = dvm_str_hash(desc) % DVM_CLASS_HASH;
+  c->desc_hash = dvm_str_hash(desc);
+  const uint32_t h = c->desc_hash % DVM_CLASS_HASH;
   c->hash_next = vm->class_hash[h];
   vm->class_hash[h] = c;
 
@@ -1187,8 +1188,8 @@ static struct dvm_field *class_find_field_slow(struct dvm_class *cls, const char
     struct dvm_field *list = statics ? c->sfields : c->ifields;
     int n = statics ? c->nsfields : c->nifields;
     for (int i = 0; i < n; ++i) {
-      if (!list[i].name || strcmp(list[i].name, name)) continue;
-      if (type && list[i].type && strcmp(list[i].type, type)) continue;
+      if (!list[i].name || !dvm_streq(list[i].name, name)) continue;
+      if (type && list[i].type && !dvm_streq(list[i].type, type)) continue;
       *owner = c;
       *index = i;
       return &list[i];
@@ -1238,15 +1239,15 @@ static struct dvm_field *class_find_field(struct dvm *vm, struct dvm_class *cls,
                          ((uintptr_t)type >> 2) * 40503u ^ (statics ? 1u : 0u)) * 2246822519u >> 7;
   struct field_hit *hit = &cache[key & 2047u];
   if (hit->missing && hit->cls == cls && hit->statics == statics &&
-      !strcmp(hit->miss_name, name) && !strcmp(hit->miss_type, type ? type : ""))
+      dvm_streq(hit->miss_name, name) && dvm_streq(hit->miss_type, type ? type : ""))
     return NULL;
   if (hit->cls == cls && hit->name == name && hit->statics == statics && hit->owner) {
     struct dvm_field *list = statics ? hit->owner->sfields : hit->owner->ifields;
     int count = statics ? hit->owner->nsfields : hit->owner->nifields;
     if (hit->index < count) {
       struct dvm_field *field = &list[hit->index];
-      if (field->name && !strcmp(field->name, name) &&
-          (!type || !field->type || !strcmp(field->type, type))) return field;
+      if (field->name && dvm_streq(field->name, name) &&
+          (!type || !field->type || dvm_streq(field->type, type))) return field;
     }
   }
   struct dvm_class *owner = NULL;
@@ -5076,6 +5077,13 @@ static bool invoke(struct dvm *vm, struct dvm_method *m, dvm_ref self,
                    const uint32_t *slots, int nslots, union dvm_value *out)
 {
   call_histogram(m);
+  /* A class is initialised by the caller's first static call or construction, before the
+   * callee has a frame: a stack trace taken inside <clinit> shows the caller beneath it,
+   * not the method whose call triggered the initialisation (code that inspects its own
+   * call chain reads exactly this). */
+  if (m && m->cls && m->cls->init_state != 2 &&
+      ((m->access & DEX_ACC_STATIC) || (m->name && !strcmp(m->name, "<init>"))) &&
+      !dvm_init_class(vm, m->cls)) return false;
   struct dvm_call_frame frame = {
     .method=m, .previous=vm->invoke_frame, .self=self,
     .arguments=slots, .argument_count=nslots>0 ? (uint32_t)nslots : 0,
@@ -5217,6 +5225,20 @@ static bool invoke_body(struct dvm *vm, struct dvm_method *m, dvm_ref self,
                 o && o->kind == DVM_OBJ_STRING ? "\"" : "");
         if (desc[0] && (strstr(desc, "Exception") || strstr(desc, "Error")))
           fprintf(stderr, "[dvm] %*s    (%s)\n", vm->depth * 2, "", desc);
+        if (one[0] == '[' && one[1] == 'L') {
+          /* Reflection hands its real arguments over in an Object[]. */
+          const uint32_t n = dvm_array_length(vm, (dvm_ref)slots[slot]);
+          const dvm_ref *items = dvm_array_data(vm, (dvm_ref)slots[slot]);
+          for (uint32_t k = 0; items && k < n && k < 8; ++k) {
+            struct dvm_object *e = items[k] ? dvm__obj(vm, items[k]) : NULL;
+            fprintf(stderr, "[dvm] %*s    [%u] = %s%s%s\n", vm->depth * 2, "", k,
+                    !e ? "null" : e->kind == DVM_OBJ_STRING ? "\""
+                    : e->cls && e->cls->name ? e->cls->name : "?",
+                    e && e->kind == DVM_OBJ_STRING
+                    ? (dvm_string_utf8(vm, items[k]) ?: "") : "",
+                    e && e->kind == DVM_OBJ_STRING ? "\"" : "");
+          }
+        }
       } else if (one[0] != 'L' && one[0] != '[') {
         union dvm_value value = {0};
         value.ju = slots[slot];
@@ -5461,7 +5483,11 @@ static int drain_pending(struct dvm *vm, bool nested)
        * callback late.  That lateness is invisible unless it is measured,
        * and it is the difference between an emulator that a timing check
        * accepts and one it does not. */
-      if (entry_due && now > entry_due + DVM_LOOPER_LATE_MS) {
+      static int looper_trace = -1;
+      if (looper_trace < 0) looper_trace = getenv("LUNARIA_TRACE_LOOPER") != NULL;
+      const bool trace_sched = dvm__sched_trace();
+      if ((looper_trace || trace_sched) && entry_due &&
+          now > entry_due + DVM_LOOPER_LATE_MS) {
         static int late_warned;
         /* The line below is capped to keep a log readable; the count is
          * not, and a summary says how many ran late and by how much. */
@@ -5476,17 +5502,18 @@ static int drain_pending(struct dvm *vm, bool nested)
                     (unsigned long long)late_worst);
           late_last_report = now;
         }
-        if (late_warned++ < 64 || dvm__sched_trace())
+        if (late_warned++ < 64 || trace_sched)
           fprintf(stderr, "[sched] %s.run() ran %llu ms after its due "
                           "time (main-looper callback)\n",
                   run && run->cls ? run->cls->name : "?",
                   (unsigned long long)(now - entry_due));
       }
-      if ((run && (run->has_code || run->builtin)) || proxy_run) {
+      if (dvm_method_runnable(run) || proxy_run) {
         union dvm_value ret;
         uint64_t before = vm->steps;
-        struct timespec looper_t0;
-        clock_gettime(CLOCK_MONOTONIC, &looper_t0);
+        const bool profile = looper_trace && !is_thread[i];
+        struct timespec looper_t0 = {0};
+        if (profile) clock_gettime(CLOCK_MONOTONIC, &looper_t0);
         /* The Runnable gets a slice of its own, so it starts from zero.
          * call_steps is only reset by dvm_call() at depth 0, and a drain
          * runs nested inside whatever call asked to wait — so without this
@@ -5530,41 +5557,37 @@ static int drain_pending(struct dvm *vm, bool nested)
         vm->call_steps = saved_steps;
         /* LUNARIA_TRACE_LOOPER: where the main looper's time goes, by
          * callback class, every five seconds. */
-        if (!is_thread[i]) {
-          static int looper_trace = -1;
+        if (profile) {
           static struct {
             const char *name;
             unsigned runs;
             uint64_t ns, steps;
           } top[24];
           static struct timespec looper_last;
-          if (looper_trace < 0) looper_trace = getenv("LUNARIA_TRACE_LOOPER") != NULL;
-          if (looper_trace) {
-            struct timespec t1;
-            clock_gettime(CLOCK_MONOTONIC, &t1);
-            const char *cname = c && c->name ? c->name : "?";
-            int slot = -1;
-            for (int k = 0; k < 24 && slot < 0; ++k)
-              if (top[k].name && !strcmp(top[k].name, cname)) slot = k;
-            for (int k = 0; k < 24 && slot < 0; ++k)
-              if (!top[k].name) {
-                top[k].name = cname;
-                slot = k;
-              }
-            if (slot >= 0) {
-              ++top[slot].runs;
-              top[slot].ns += (uint64_t)(t1.tv_sec - looper_t0.tv_sec) * 1000000000ull +
-                              (uint64_t)(t1.tv_nsec - looper_t0.tv_nsec);
-              top[slot].steps += vm->steps - before;
+          struct timespec t1;
+          clock_gettime(CLOCK_MONOTONIC, &t1);
+          const char *cname = c && c->name ? c->name : "?";
+          int slot = -1;
+          for (int k = 0; k < 24 && slot < 0; ++k)
+            if (top[k].name && !strcmp(top[k].name, cname)) slot = k;
+          for (int k = 0; k < 24 && slot < 0; ++k)
+            if (!top[k].name) {
+              top[k].name = cname;
+              slot = k;
             }
-            if (t1.tv_sec - looper_last.tv_sec >= 5) {
-              for (int k = 0; k < 24; ++k)
-                if (top[k].name && top[k].ns > 20000000ull)
-                  fprintf(stderr, "[looper] %6.0f ms %6u runs %10llu steps  %s\n", top[k].ns / 1e6,
-                          top[k].runs, (unsigned long long)top[k].steps, top[k].name);
-              memset(top, 0, sizeof top);
-              looper_last = t1;
-            }
+          if (slot >= 0) {
+            ++top[slot].runs;
+            top[slot].ns += (uint64_t)(t1.tv_sec - looper_t0.tv_sec) * 1000000000ull +
+                            (uint64_t)(t1.tv_nsec - looper_t0.tv_nsec);
+            top[slot].steps += vm->steps - before;
+          }
+          if (t1.tv_sec - looper_last.tv_sec >= 5) {
+            for (int k = 0; k < 24; ++k)
+              if (top[k].name && top[k].ns > 20000000ull)
+                fprintf(stderr, "[looper] %6.0f ms %6u runs %10llu steps  %s\n", top[k].ns / 1e6,
+                        top[k].runs, (unsigned long long)top[k].steps, top[k].name);
+            memset(top, 0, sizeof top);
+            looper_last = t1;
           }
         }
         char how[256];
@@ -5603,16 +5626,8 @@ static int drain_pending(struct dvm *vm, bool nested)
                   c && c->name ? c->name : "?", vm->drain_depth,
                   (unsigned long long)(vm->steps - before));
         }
-        static int log_n = 0;
-        /* The cap keeps startup readable; a trace run wants every one of
-           them, because a runnable that keeps re-queueing is the symptom.
-           An exception is not startup noise: it is dropped together with
-           the rest of the Runnable (Volley's Request.finish never runs),
-           and once the first two dozen callbacks have passed it used to
-           vanish entirely. Cross Worlds' sign-in delivery is one of those. */
         const bool failed = how[0] != '\0';
-        const bool report = failed || log_n < 24 || vm->trace;
-        if (!failed) ++log_n;
+        const bool report = failed || vm->trace;
         if (report)
           fprintf(stderr, "[dvm] thread %s.run() ran %llu steps%s%s\n",
                   c && c->name ? c->name : "?",
@@ -6562,6 +6577,17 @@ void dvm_gil_release(struct dvm *vm)
     const unsigned long long held = gil_ns_since(&g_gil_held_since, &now);
     atomic_fetch_add_explicit(&g_gil_held_ns, held, memory_order_relaxed);
     gil_prof_account(vm, held);
+    /* A hold this long starves every other Java thread and every guest JNI call.
+     * Name what was running so the cause is in the log, not a guess. */
+    if (held > 300000000ull && vm->ncallstack > 0 && vm->ncallstack <= 128) {
+      const struct dvm_method *top = vm->callstack[vm->ncallstack - 1];
+      const struct dvm_method *root = vm->callstack[0];
+      fprintf(stderr, "[gil] thread %u (%s) held the interpreter lock for %.0f ms; "
+              "stack depth %d, root %s.%s, top %s.%s\n", g_gil_owner_id,
+              g_gil_owner_what ? g_gil_owner_what : "?", (double)held / 1e6, vm->ncallstack,
+              root && root->cls ? root->cls->name : "?", root && root->name ? root->name : "?",
+              top && top->cls ? top->cls->name : "?", top && top->name ? top->name : "?");
+    }
   }
   struct dvm_gil_waiter *w = g_gil_head;
   if (w) {
@@ -6919,6 +6945,7 @@ void dvm_destroy(struct dvm *vm)
   dvm_nsd_finish(vm);
   dvm_alarm_finish(vm);
   dvm_glsurface_finish(vm);
+  dvm_media_finish(vm);
   dvm_graphics_finish(vm);
   luna_fd_close(vm->io_cancel[0]);
   luna_fd_close(vm->io_cancel[1]);

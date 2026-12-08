@@ -566,6 +566,55 @@ int luna_os_residency(void *addr, size_t len, unsigned char *vector)
   return result;
 }
 
+static size_t mac_resident_bytes(void *addr, size_t len)
+{
+  /* The VM map is a list of regions, each with its resident count, so this
+   * walks a few hundred entries instead of paging through a million. For a
+   * partial region, count only the requested pages. */
+  mach_vm_address_t at = (mach_vm_address_t)(uintptr_t)addr;
+  const mach_vm_address_t end = at + len;
+  uint64_t pages = 0;
+  while (at < end) {
+    mach_vm_address_t region = at;
+    mach_vm_size_t size = 0;
+    vm_region_top_info_data_t info;
+    mach_msg_type_number_t count = VM_REGION_TOP_INFO_COUNT;
+    mach_port_t object = MACH_PORT_NULL;
+    if (mach_vm_region(mach_task_self(), &region, &size, VM_REGION_TOP_INFO,
+                       (vm_region_info_t)&info, &count, &object) != KERN_SUCCESS)
+      break;
+    if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
+    if (region >= end || !size) break;
+    const mach_vm_address_t region_end = region + size;
+    if (region >= at && region_end <= end) {
+      pages += (uint64_t)info.private_pages_resident + info.shared_pages_resident;
+    } else {
+      const mach_vm_address_t limit = region_end < end ? region_end : end;
+      mach_vm_address_t first = region > at ? region : at;
+      unsigned char resident[4096];
+      while (first < limit) {
+        const size_t remaining = (size_t)((limit - first) / vm_page_size);
+        const size_t count_pages = remaining < sizeof resident ? remaining : sizeof resident;
+        if (!count_pages) break;
+        const size_t bytes = count_pages * vm_page_size;
+        if (!luna_os_residency((void *)(uintptr_t)first, bytes, resident))
+          for (size_t i = 0; i < count_pages; ++i) pages += resident[i];
+        first += bytes;
+      }
+    }
+    at = region_end;
+  }
+  return (size_t)(pages * (uint64_t)vm_page_size);
+}
+
+size_t luna_os_resident_bytes(const struct luna_resident_range *ranges, size_t count)
+{
+  size_t total = 0;
+  for (size_t i = 0; i < count; ++i)
+    total += mac_resident_bytes(ranges[i].addr, ranges[i].len);
+  return total;
+}
+
 /* ---- anonymous shared memory ------------------------------------------- */
 
 int luna_os_shm_create(const char *name, size_t size)
@@ -610,6 +659,22 @@ int luna_os_fd_path(int fd, char *buf, size_t bufsz)
   }
   if (strlen(full) >= bufsz) return -1;
   strcpy(buf, full);
+  return 0;
+}
+
+int luna_os_resource_dir(char *buf, size_t bufsz)
+{
+  static const char bundle[] = "/Contents/MacOS";
+  if (luna_os_executable_path(buf, bufsz)) return -1;
+  char *slash = strrchr(buf, '/');
+  if (!slash) { errno = ENOENT; return -1; }
+  *slash = '\0';
+  size_t len = (size_t)(slash - buf), tail = sizeof bundle - 1;
+  if (len > tail && !strcmp(buf + len - tail, bundle)) {
+    static const char resources[] = "/Contents/Resources";
+    if (len - tail + sizeof resources > bufsz) { errno = ENAMETOOLONG; return -1; }
+    memcpy(buf + len - tail, resources, sizeof resources);
+  }
   return 0;
 }
 
@@ -1122,6 +1187,17 @@ int luna_os_signal_fd(int fd, const void *mask, size_t mask_size, int flags)
 void luna_os_tune_allocator(void)
 {
   /* The system allocator already keeps freed blocks for reuse. */
+}
+
+int luna_os_current_cpu(void)
+{
+  return -1;   /* macOS does not expose the CPU a thread is on */
+}
+
+int luna_os_sync_all(void)
+{
+  sync();
+  return 0;
 }
 
 int luna_os_cpu_count(void)

@@ -732,6 +732,31 @@ int luna_os_residency(void *addr, size_t len, unsigned char *vector)
   return 0;
 }
 
+static size_t windows_resident_bytes(void *addr, size_t len)
+{
+  /* Committed bytes, walked region by region: asking the working set about a
+   * multi-gigabyte window page by page costs a system call per 256 pages. */
+  uintptr_t at = (uintptr_t)addr;
+  const uintptr_t end = at + len;
+  size_t bytes = 0;
+  while (at < end) {
+    MEMORY_BASIC_INFORMATION mapping;
+    if (!VirtualQuery((void *)at, &mapping, sizeof mapping) || !mapping.RegionSize) break;
+    const uintptr_t next = (uintptr_t)mapping.BaseAddress + mapping.RegionSize;
+    if (mapping.State == MEM_COMMIT) bytes += (size_t)((next < end ? next : end) - at);
+    at = next;
+  }
+  return bytes;
+}
+
+size_t luna_os_resident_bytes(const struct luna_resident_range *ranges, size_t count)
+{
+  size_t total = 0;
+  for (size_t i = 0; i < count; ++i)
+    total += windows_resident_bytes(ranges[i].addr, ranges[i].len);
+  return total;
+}
+
 /* ---- anonymous shared memory ------------------------------------------- */
 
 int luna_os_shm_create(const char *name, size_t size)
@@ -796,6 +821,15 @@ int luna_os_executable_path(char *buf, size_t bufsz)
   return 0;
 }
 
+int luna_os_resource_dir(char *buf, size_t bufsz)
+{
+  if (luna_os_executable_path(buf, bufsz)) return -1;
+  char *slash = strrchr(buf, '/');
+  if (!slash) { errno = ENOENT; return -1; }
+  *slash = '\0';
+  return 0;
+}
+
 int luna_os_symbol_is_function(void *address)
 {
   MEMORY_BASIC_INFORMATION mi;
@@ -847,6 +881,16 @@ int luna_os_signal_fd(int fd, const void *mask, size_t mask_size, int flags)
 void luna_os_tune_allocator(void)
 {
   /* The process heap already keeps freed blocks for reuse. */
+}
+
+int luna_os_current_cpu(void)
+{
+  return (int)GetCurrentProcessorNumber();
+}
+
+int luna_os_sync_all(void)
+{
+  return 0;   /* there is no whole-system flush to ask for */
 }
 
 int luna_os_cpu_count(void)

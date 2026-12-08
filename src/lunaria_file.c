@@ -244,6 +244,19 @@ void luna_file_set_mac(luna_file_mac_check check)
   mac_check=check;
   sym_leave();
 }
+/* Run as another principal for a while (a call into an in-process service that is a separate
+ * process on a device): installs uid/gid and returns the ones they replace. */
+void luna_file_swap_credentials(unsigned *uid,unsigned *gid)
+{
+  sym_enter();
+  verdicts_changed();
+  const unsigned old_uid=file_uid,old_gid=file_gid;
+  file_uid=*uid;
+  file_gid=*gid;
+  *uid=old_uid;
+  *gid=old_gid;
+  sym_leave();
+}
 void luna_file_set_credentials(unsigned uid,unsigned gid,luna_file_inode_mapper mapper)
 {
   sym_enter();
@@ -267,7 +280,7 @@ struct verdict {
   uint64_t hash, expires, generation;
   char path[SYM_PATH];
 };
-static struct verdict verdicts[2][VERDICT_SLOTS];
+static struct verdict verdicts[3][VERDICT_SLOTS];
 static void verdicts_changed(void) {
   ++verdict_generation;
   verdict_dirty=1;
@@ -315,6 +328,35 @@ static int sym_inode(const char *path,luna_file_info *info)
   return inode_mapper(path,info);
 }
 /* Evaluate DAC using guest credentials even when the host process is root. */
+static int sym_check_permission(const char *path,int mode,luna_file_info *info)
+{
+  if (!sym_inode(path,info)) return 0;
+  unsigned bits=info->mode>>(file_uid==info->uid ? 6 : file_gid==info->gid ? 3 : 0);
+  if (((unsigned)mode&bits)==(unsigned)mode && !(mac_check && mac_check(path,mode))) return 0;
+  errno=EACCES;
+  return -1;
+}
+/* The guest's filesystem lives in a directory of the host's.  The host directories above it are
+ * plumbing, not part of the guest's tree, so a walk to something inside the guest root does not
+ * ask the guest principal for search permission on them. */
+static char namespace_root[SYM_PATH];
+void luna_file_set_namespace_root(const char *root)
+{
+  sym_enter();
+  verdicts_changed();
+  snprintf(namespace_root,sizeof namespace_root,"%s",root ? root : "");
+  sym_leave();
+}
+static int sym_above_namespace(const char *prefix)
+{
+  const size_t n=strlen(prefix),r=strlen(namespace_root);
+  return r>n && !strncmp(namespace_root,prefix,n) && (n==1 || namespace_root[n]=='/');
+}
+static int sym_inside_namespace(const char *path)
+{
+  const size_t r=strlen(namespace_root);
+  return r && !strncmp(path,namespace_root,r) && (!path[r] || path[r]=='/');
+}
 static int sym_permission_uncached(const char *path,int mode,int directory);
 static int sym_permission(const char *path,int mode,int directory)
 {
@@ -333,11 +375,7 @@ static int sym_permission_uncached(const char *path,int mode,int directory)
     errno=ENOTDIR;
     return -1;
   }
-  if (!sym_inode(path,&info)) return 0;
-  unsigned bits=info.mode>>(file_uid==info.uid ? 6 : file_gid==info.gid ? 3 : 0);
-  if (((unsigned)mode&bits)==(unsigned)mode && !(mac_check && mac_check(path,mode))) return 0;
-  errno=EACCES;
-  return -1;
+  return sym_check_permission(path,mode,&info);
 }
 static int sym_parent_permission(const char *path,int mode)
 {
@@ -372,8 +410,9 @@ static int sym_open_permission(const char *path,int flags)
   if (flags&O_PATH) return 0;
 #endif
   int access=flags&O_ACCMODE;
-  return sym_permission(path,(access==O_WRONLY ? 0 : 4) |
-                        (access==O_RDONLY && !(flags&O_TRUNC) ? 0 : 2),0);
+  int required=(access==O_WRONLY ? 0 : 4) |
+               (access==O_RDONLY && !(flags&O_TRUNC) ? 0 : 2);
+  return sym_check_permission(path,required,&info);
 }
 static int sym_owner_permission(const char *path)
 {
@@ -451,6 +490,41 @@ static int sym_text(const char *metadata,char *target,size_t cap)
   target[have]=0;
   return 1;
 }
+/* 1 when the directory holding path has no link metadata in it at all, so a
+ * name missing from it cannot be a link either and its ".sym.<name>" file need
+ * not be looked for.  A game probing hundreds of names that do not exist (every
+ * alternative location of a file it is about to load) otherwise costs a stat
+ * and a failed open apiece on the slowest filesystem the data may live on.
+ * Kept like the other verdicts: thrown away by anything here that creates or
+ * removes a link, and by the time limit for a change made behind our back. */
+static int sym_dir_has_no_links(const char *path)
+{
+  const char *slash=strrchr(path,'/');
+  if (!slash || slash==path || (size_t)(slash-path)>=SYM_PATH) return 0;
+  char dirpath[SYM_PATH];
+  memcpy(dirpath,path,(size_t)(slash-path));
+  dirpath[slash-path]=0;
+  if (verdict_known(2,dirpath)) return 1;
+  luna_directory *dir=luna_directory_open(dirpath);
+  if (!dir) return 0;
+  int complete=1,found=0;
+  unsigned seen=0;
+  luna_directory_entry *entry;
+  while ((entry=luna_directory_read(dir))) {
+    if (++seen>16384u) {
+      complete=0;
+      break;
+    }
+    if (!strncmp(entry->d_name,".sym.",5) || !strncmp(entry->d_name,".sym-stage-",11)) {
+      found=1;
+      break;
+    }
+  }
+  luna_directory_close(dir);
+  if (!complete || found) return 0;
+  verdict_remember(2,dirpath);
+  return 1;
+}
 static int sym_probe(const char *path,char *metadata,char *target)
 {
   luna_file_info info;
@@ -463,6 +537,10 @@ static int sym_probe(const char *path,char *metadata,char *target)
     return 0;
   }
   if (errno!=ENOENT && errno!=ENOTDIR) return -1;
+  if (errno==ENOENT && sym_dir_has_no_links(path)) {
+    (void)sym_name(path,metadata,SYM_PATH);
+    return 0;
+  }
   if (sym_name(path,metadata,SYM_PATH)) return 0;
   int link=sym_text(metadata,target,SYM_PATH);
   if (link==0) verdict_remember(1,path);
@@ -588,7 +666,7 @@ static int sym_resolve(const char *path,char *out,size_t cap,int follow)
       if (sym_copy(prefix,sizeof prefix,path)) return -1;
       for (size_t i=1; prefix[i]; ++i) if (prefix[i]=='/' && prefix[i-1]!='/') {
           prefix[i]=0;
-          int r=sym_permission(prefix,1,1);
+          int r=sym_above_namespace(prefix) && sym_inside_namespace(path) ? 0 : sym_permission(prefix,1,1);
           prefix[i]='/';
           if (r) return -1;
         }
@@ -616,7 +694,8 @@ restart:
     }
     int link=sym_probe(prefix,metadata,target);
     if (link<0) return -1;
-    if (!link && work[i] && sym_permission(prefix,1,1)) return -1;
+    if (!link && work[i] && !(sym_above_namespace(prefix) && sym_inside_namespace(path)) &&
+        sym_permission(prefix,1,1)) return -1;
     if (link && (follow || work[i])) {
       if (++hops>40) {
         errno=ELOOP;
@@ -1113,10 +1192,13 @@ static int sym_stat(const char *path,struct stat *info,int follow)
     projected.uid=info->st_uid;
     projected.gid=info->st_gid;
     projected.mode=info->st_mode;
+    projected.size=(int64_t)info->st_size;
     if (sym_inode(actual,&projected)) {
       info->st_uid=projected.uid;
       info->st_gid=projected.gid;
       info->st_mode=projected.mode;
+      /* procfs files report no size: the mapper says so by zeroing it. */
+      info->st_size=(off_t)projected.size;
     }
   }
   sym_leave();
@@ -1356,6 +1438,9 @@ static const struct {
   {"data/user_de/0",0771,1000,1000},{"data/app",0771,1000,1000},
   {"data/local",0751,0,0},{"data/local/tmp",0771,2000,2000},
   {"data/misc",01771,1000,9998},{"data/system",0775,1000,1000},
+  /* Created by init: the Widevine HAL's .rc does `mkdir /data/vendor/mediadrm 0770 media mediadrm`, and the
+   * plugin, which runs in the app process here, keeps its keybox and provisioning state below it. */
+  {"data/vendor",0771,0,0},{"data/vendor/mediadrm",0770,1013,1031},
   /* The read-only platform: root's, with /system/bin in the shell group. */
   {"system",0755,0,0},{"system/bin",0755,0,2000},{"system/usr",0755,0,0},
   {"system/app",0755,0,0},{"system/priv-app",0755,0,0},{"system/framework",0755,0,0},
@@ -1432,6 +1517,13 @@ int luna_android_fs_inode(const char *path,luna_file_info *info)
     info->uid=android_fs_files[i].uid;
     info->gid=android_fs_files[i].gid;
     info->mode=(info->mode&~07777u)|android_fs_files[i].mode;
+    luna_android_platform_device(path,info);
+    return 1;
+  }
+  /* What the Widevine HAL service creates below its init-made directory belongs to the service. */
+  if (!strncmp(path,"/data/vendor/mediadrm/",22)) {
+    info->uid=1013;
+    info->gid=1031;
     luna_android_platform_device(path,info);
     return 1;
   }

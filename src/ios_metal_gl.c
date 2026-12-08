@@ -23,6 +23,7 @@
 
 #define _GNU_SOURCE
 #include <stdint.h>
+#include "lunaria_os.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,16 +47,15 @@ struct msl_stage {
     struct msl_buf buf[8];
     struct msl_tex tex[16];
 };
-int msl_translate(const char *source, const char *entry, int vertex, struct msl_stage *out, char *error, size_t error_size);
+int msl_translate(const char *source, const char *entry, int vertex, const struct ios_metal_constants *constants,
+                  struct msl_stage *out, char *error, size_t error_size);
 void msl_stage_free(struct msl_stage *stage);
 
 extern int arm_exec_host_egl_init(void);
 extern int arm_exec_host_egl_handles(void **display, void **config);
 extern void *arm_exec_a64_image_pointer(uint64_t address, size_t size, unsigned prot);
 extern bool luna_comp_active(void);
-extern int arm_exec_touch_poll(int *action, float *x, float *y);
 extern void luna_touch_test_tick(int frame_count);
-extern void arm_exec_pause_poll(void);
 extern bool luna_comp_submit_framebuffer(int w, int h, int swap_interval, unsigned int framebuffer, bool top_first);
 extern void luna_comp_submit_pixels(int w, int h, const void *pixels, int stride, bool bgra, int swap_interval);
 
@@ -225,7 +225,7 @@ static int pixel_format_describe(unsigned format, struct texture *t)
     case 115: t->internal = GL_RGBA16F; t->pixel_format = GL_RGBA; t->pixel_type = GL_HALF_FLOAT; t->bytes_per_pixel = 8; break;
     case 125: t->internal = GL_RGBA32F; t->pixel_format = GL_RGBA; t->pixel_type = GL_FLOAT; t->bytes_per_pixel = 16; break;
     case 252: t->internal = GL_DEPTH_COMPONENT32F; t->pixel_format = GL_DEPTH_COMPONENT; t->pixel_type = GL_FLOAT; t->bytes_per_pixel = 4; t->is_depth = 1; break;
-    case 253: t->internal = GL_STENCIL_INDEX8; t->pixel_format = GL_STENCIL_INDEX; t->pixel_type = GL_UNSIGNED_BYTE; t->bytes_per_pixel = 1; t->has_stencil = 1; break;
+    case 253: t->internal = GL_DEPTH32F_STENCIL8; t->pixel_format = GL_STENCIL_INDEX; t->pixel_type = GL_UNSIGNED_BYTE; t->bytes_per_pixel = 1; t->has_stencil = 1; break;
     case 260: t->internal = GL_DEPTH32F_STENCIL8; t->pixel_format = GL_DEPTH_STENCIL; t->pixel_type = GL_FLOAT_32_UNSIGNED_INT_24_8_REV; t->bytes_per_pixel = 8; t->is_depth = 1; t->has_stencil = 1; break;
     /* PVRTC 4bpp is decoded to RGBA8 on upload: the host GL has no such format. */
     case 162: case 163: case 166: case 167:
@@ -243,6 +243,9 @@ static int pixel_format_describe(unsigned format, struct texture *t)
 /* ---- GL state -------------------------------------------------------------------------------------------- */
 
 static GLuint fbo, resolve_fbo_read, resolve_fbo_draw, vao, ring_buffer;
+/* GLES requires a common image when depth and stencil are both attached. */
+static GLuint packed_ds, aspect_fbo;
+static unsigned packed_width, packed_height, packed_samples;
 static size_t ring_size, ring_head;
 static unsigned commit_stamp;
 
@@ -263,6 +266,8 @@ static int gl_setup(void)
         return -1;
     }
     fprintf(stderr, "[metal-gl] %s / %s\n", glGetString(GL_RENDERER), glGetString(GL_VERSION));
+    glGenFramebuffers(1, &aspect_fbo);
+    glGenRenderbuffers(1, &packed_ds);
     glGenFramebuffers(1, &fbo);
     glGenFramebuffers(1, &resolve_fbo_read);
     glGenFramebuffers(1, &resolve_fbo_draw);
@@ -370,6 +375,7 @@ static int job_texture_create(void *p)
     default:
         glTexStorage3D(t->target, t->mipmaps, t->internal, t->width, t->height, t->array * 6); break;
     }
+    if (t->format==253) glTexParameteri(t->target,GL_DEPTH_STENCIL_TEXTURE_MODE,GL_STENCIL_INDEX);
     if (a->format == 1) { /* A8Unorm: alpha only */
         glTexParameteri(t->target, GL_TEXTURE_SWIZZLE_R, GL_ZERO);
         glTexParameteri(t->target, GL_TEXTURE_SWIZZLE_G, GL_ZERO);
@@ -398,53 +404,97 @@ static unsigned pvrtc_twiddle(unsigned ysize, unsigned xsize, unsigned y, unsign
     return twiddled | ((max_value >> shift) << (2 * shift));
 }
 
-static void pvrtc_colors(const uint8_t *block, int a[4], int b[4])
+/* Decode endpoint colours once per word in their native 5:5:5:4 precision.
+ * The bilinear interpolation takes place before expansion to eight bits. */
+struct pvrtc_block {
+    uint8_t endpoint[2][4], weight[32], mode;
+};
+
+static void pvrtc_endpoint(unsigned v, int second, uint8_t c[4])
 {
-    unsigned word = block[4] | block[5] << 8 | block[6] << 16 | (unsigned)block[7] << 24;
-    unsigned ca = word & 0xffff, cb = word >> 16;
-    if (ca & 0x8000) { /* opaque: R5 G5 B4 */
-        unsigned r = (ca >> 10) & 31, g = (ca >> 5) & 31, bl = (ca & 0x1e) >> 1;
-        a[0] = r << 3 | r >> 2; a[1] = g << 3 | g >> 2; a[2] = bl << 4 | bl; a[3] = 255;
-    } else {               /* A3 R4 G4 B3 */
-        unsigned al = (ca >> 12) & 7, r = (ca >> 8) & 15, g = (ca >> 4) & 15, bl = (ca & 0xe) >> 1;
-        a[0] = r << 4 | r; a[1] = g << 4 | g; a[2] = bl << 5 | bl << 2 | bl >> 1; a[3] = al << 5 | al << 2 | al >> 1;
-    }
-    if (cb & 0x8000) {     /* opaque: R5 G5 B5 */
-        unsigned r = (cb >> 10) & 31, g = (cb >> 5) & 31, bl = cb & 31;
-        b[0] = r << 3 | r >> 2; b[1] = g << 3 | g >> 2; b[2] = bl << 3 | bl >> 2; b[3] = 255;
-    } else {               /* A3 R4 G4 B4 */
-        unsigned al = (cb >> 12) & 7, r = (cb >> 8) & 15, g = (cb >> 4) & 15, bl = cb & 15;
-        b[0] = r << 4 | r; b[1] = g << 4 | g; b[2] = bl << 4 | bl; b[3] = al << 5 | al << 2 | al >> 1;
+    if (v & 0x8000) {
+        c[0] = v >> 10 & 31; c[1] = v >> 5 & 31;
+        c[2] = second ? v & 31 : (v & 30) | ((v >> 4) & 1);
+        c[3] = 15;
+    } else {
+        unsigned r = v >> 8 & 15, g = v >> 4 & 15, b = v & 15;
+        c[0] = r * 2 + (r >> 3); c[1] = g * 2 + (g >> 3);
+        c[2] = second ? b * 2 + (b >> 3) : (b & 14) * 2 + (b >> 2);
+        c[3] = (v >> 11) & 14;
     }
 }
 
-static void pvrtc4_decode(const uint8_t *data, unsigned w, unsigned h, int opaque, uint8_t *out)
+static void pvrtc_unpack(struct pvrtc_block *block, const uint8_t *src, unsigned width)
 {
-    unsigned bw = w / 4 < 2 ? 2 : w / 4, bh = h / 4 < 2 ? 2 : h / 4;
-    static const int weight[4] = {0, 3, 5, 8};
+    static const uint8_t weights[] = {0,3,5,8}, punch[] = {0,4,12,8};
+    uint32_t bits = (uint32_t)src[3]<<24 | src[2]<<16 | src[1]<<8 | src[0];
+    pvrtc_endpoint(src[4] | src[5]<<8, 0, block->endpoint[0]);
+    pvrtc_endpoint(src[6] | src[7]<<8, 1, block->endpoint[1]);
+    block->mode = src[4] & 1;
+    if (width == 4) {
+        const uint8_t *table = block->mode ? punch : weights;
+        for (unsigned i = 0; i < 16; i++, bits >>= 2) block->weight[i] = table[bits & 3];
+    } else if (!block->mode) {
+        for (unsigned i = 0; i < 32; i++, bits >>= 1) block->weight[i] = (bits & 1) * 8;
+    } else {
+        if (bits & 1) {
+            block->mode = 2 + ((bits >> 20) & 1);
+            bits = (bits & ~(1u<<20)) | ((bits >> 1) & (1u<<20));
+        }
+        bits = (bits & ~1u) | ((bits >> 1) & 1);
+        for (unsigned y = 0; y < 4; y++)
+            for (unsigned x = y & 1; x < 8; x += 2, bits >>= 2)
+                block->weight[y*8+x] = weights[bits & 3];
+    }
+}
+
+static unsigned pvrtc_sample(const struct pvrtc_block *blocks, unsigned nx, unsigned ny, unsigned x, unsigned y)
+{
+    return blocks[((y/4) & (ny-1))*nx + ((x/8) & (nx-1))].weight[(y&3)*8 + (x&7)];
+}
+
+int ios_pvrtc_decode(const uint8_t *data, unsigned w, unsigned h, unsigned width, unsigned channels, int opaque, uint8_t *out)
+{
+    if (!data || !out || !w || !h || (w & (w-1)) || (h & (h-1)) || (width != 4 && width != 8) || (channels != 3 && channels != 4)) return 0;
+    unsigned nx = w/width < 2 ? 2 : w/width, ny = h/4 < 2 ? 2 : h/4;
+    if ((size_t)nx > SIZE_MAX/ny/sizeof(struct pvrtc_block)) return 0;
+    struct pvrtc_block *blocks = malloc((size_t)nx*ny*sizeof *blocks);
+    if (!blocks) return 0;
+    for (unsigned y = 0; y < ny; y++)
+        for (unsigned x = 0; x < nx; x++)
+            pvrtc_unpack(&blocks[(size_t)y*nx+x],data+8ull*pvrtc_twiddle(ny,nx,y,x),width);
     for (unsigned y = 0; y < h; y++) {
-        int by0 = (int)((int)y - 2) >> 2;
-        unsigned fy = (unsigned)((int)y - 2) & 3;
+        unsigned top = ((y-2)/4) & (ny-1), fy = (y-2) & 3;
         for (unsigned x = 0; x < w; x++) {
-            int bx0 = (int)((int)x - 2) >> 2;
-            unsigned fx = (unsigned)((int)x - 2) & 3;
-            int a[4][4], b[4][4];
-            for (int k = 0; k < 4; k++) {
-                unsigned bx = (unsigned)(bx0 + (k & 1)) & (bw - 1), by = (unsigned)(by0 + (k >> 1)) & (bh - 1);
-                pvrtc_colors(data + 8 * pvrtc_twiddle(bh, bw, by, bx), a[k], b[k]);
+            unsigned left = ((x-width/2)/width) & (nx-1), fx = (x-width/2) & (width-1);
+            const struct pvrtc_block *p = blocks + top*nx, *q = blocks + ((top+1)&(ny-1))*nx;
+            const struct pvrtc_block *own = blocks + (y/4)*nx + x/width;
+            unsigned right = (left+1)&(nx-1), weight;
+            if (width == 8 && own->mode && ((x^y)&1)) {
+                unsigned sum = 0, count = 0;
+                if (own->mode != 3) { sum += pvrtc_sample(blocks,nx,ny,x-1,y) + pvrtc_sample(blocks,nx,ny,x+1,y); count += 2; }
+                if (own->mode != 2) { sum += pvrtc_sample(blocks,nx,ny,x,y-1) + pvrtc_sample(blocks,nx,ny,x,y+1); count += 2; }
+                weight = (sum + count/2)/count;
+            } else weight = own->weight[(y&3)*width + (x&(width-1))];
+            int transparent = weight == 12;
+            if (transparent) weight = 4;
+            uint8_t *pixel = out + channels*((size_t)y*w+x);
+            for (unsigned c = 0; c < channels; c++) {
+                unsigned v[2];
+                for (unsigned e = 0; e < 2; e++) {
+                    unsigned t = p[left].endpoint[e][c]*(width-fx) + p[right].endpoint[e][c]*fx;
+                    unsigned b = q[left].endpoint[e][c]*(width-fx) + q[right].endpoint[e][c]*fx;
+                    unsigned n = t*(4-fy) + b*fy;
+                    unsigned shift = (width == 8) + (c != 3);
+                    v[e] = (n >> shift) + (n >> (shift + (c == 3 ? 4 : 5)));
+                }
+                pixel[c] = (v[0]*(8-weight) + v[1]*weight)/8;
             }
-            const uint8_t *own = data + 8 * pvrtc_twiddle(bh, bw, (y / 4) & (bh - 1), (x / 4) & (bw - 1));
-            unsigned mod = own[0] | own[1] << 8 | own[2] << 16 | (unsigned)own[3] << 24;
-            int wgt = weight[(mod >> (2 * ((y & 3) * 4 + (x & 3)))) & 3];
-            uint8_t *o = out + 4 * ((size_t)y * w + x);
-            for (int c = 0; c < 4; c++) {
-                int pa = ((a[0][c] * (4 - fx) + a[1][c] * fx) * (4 - fy) + (a[2][c] * (4 - fx) + a[3][c] * fx) * fy) / 16;
-                int pb = ((b[0][c] * (4 - fx) + b[1][c] * fx) * (4 - fy) + (b[2][c] * (4 - fx) + b[3][c] * fx) * fy) / 16;
-                o[c] = (uint8_t)((pa * (8 - wgt) + pb * wgt) / 8);
-            }
-            if (opaque) o[3] = 255;
+            if (channels == 4 && (opaque || transparent)) pixel[3] = opaque ? 255 : 0;
         }
     }
+    free(blocks);
+    return 1;
 }
 
 struct io_args {
@@ -506,10 +556,25 @@ static int job_texture_upload(void *p)
     uint8_t *swapped = NULL;
     const uint8_t *data = a->data;
     unsigned long row_pixels = t->bytes_per_pixel ? a->row / t->bytes_per_pixel : 0;
-    if (t->block_bytes) {
+    GLenum format=t->pixel_format, type=t->pixel_type;
+    if (t->format==253) {
+        if (pixels>SIZE_MAX/8) return -1;
+        swapped=calloc(pixels,8);
+        if (!swapped) return -1;
+        size_t stride=a->row ? a->row : a->w;
+        size_t image=a->image ? a->image : stride*a->h;
+        for (size_t z=0;z<(a->d?a->d:1);z++)
+            for (size_t y=0;y<a->h;y++)
+                for (size_t x=0;x<a->w;x++)
+                    ((uint32_t *)swapped)[2*((z*a->h+y)*a->w+x)+1]=data[z*image+y*stride+x];
+        data=swapped;
+        row_pixels=a->w;
+        format=GL_DEPTH_STENCIL;
+        type=GL_FLOAT_32_UNSIGNED_INT_24_8_REV;
+    } else if (t->block_bytes) {
         swapped = malloc((size_t)a->w * a->h * 4 + 16);
         if (!swapped) return -1;
-        pvrtc4_decode(data, (unsigned)a->w, (unsigned)a->h, t->format < 164, swapped);
+        if (!ios_pvrtc_decode(data, (unsigned)a->w, (unsigned)a->h, 4, 4, t->format < 164, swapped)) { free(swapped); return -1; }
         data = swapped;
         row_pixels = a->w;
     } else if (t->swap_rb && t->bytes_per_pixel == 4) {
@@ -521,13 +586,13 @@ static int job_texture_upload(void *p)
     glBindTexture(t->target, t->gl);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)(row_pixels == a->w ? 0 : row_pixels));
-    glPixelStorei(GL_UNPACK_IMAGE_HEIGHT, a->row && a->image ? (GLint)(a->image / a->row) : 0);
+    glPixelStorei(GL_UNPACK_IMAGE_HEIGHT, t->format!=253 && a->row && a->image ? (GLint)(a->image / a->row) : 0);
     if (t->target == GL_TEXTURE_2D || t->target == GL_TEXTURE_CUBE_MAP)
-        glTexSubImage2D(face_target(t, a->slice), a->level, a->x, a->y, a->w, a->h, t->pixel_format, t->pixel_type, data);
+        glTexSubImage2D(face_target(t, a->slice), a->level, a->x, a->y, a->w, a->h, format, type, data);
     else if (t->target == GL_TEXTURE_3D)
-        glTexSubImage3D(t->target, a->level, a->x, a->y, a->z, a->w, a->h, a->d ? a->d : 1, t->pixel_format, t->pixel_type, data);
+        glTexSubImage3D(t->target, a->level, a->x, a->y, a->z, a->w, a->h, a->d ? a->d : 1, format, type, data);
     else
-        glTexSubImage3D(t->target, a->level, a->x, a->y, a->slice, a->w, a->h, 1, t->pixel_format, t->pixel_type, data);
+        glTexSubImage3D(t->target, a->level, a->x, a->y, a->slice, a->w, a->h, 1, format, type, data);
     glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
     glPixelStorei(GL_UNPACK_IMAGE_HEIGHT, 0);
     free(swapped);
@@ -641,6 +706,9 @@ static GLuint compile_shader(GLenum type, const char *source, const char *name)
     return s;
 }
 
+static int translate_library(struct library *, struct ios_metal_air, const char *, int,
+                             struct msl_stage *, char *, size_t, struct ios_metal_pipeline *);
+
 struct pipeline_args { unsigned long id; const struct ios_metal_pipeline *desc; };
 
 static int job_pipeline_create(void *p)
@@ -653,18 +721,27 @@ static int job_pipeline_create(void *p)
     if (!pl) return -1;
     pl->desc = *a->desc;
     char error[256] = "";
-    if (msl_translate(vl->u.library->source, a->desc->vertex_name, 1, &pl->vertex, error, sizeof error) ||
-        (fl && msl_translate(fl->u.library->source, a->desc->fragment_name, 0, &pl->fragment, error, sizeof error))) {
-        fprintf(stderr, "[metal-gl] MSL translation of %s/%s failed: %s\n", a->desc->vertex_name,
+    if (translate_library(vl->u.library, a->desc->vertex_air, a->desc->vertex_name, 1, &pl->vertex, error, sizeof error, &pl->desc) ||
+        (fl && translate_library(fl->u.library, a->desc->fragment_air, a->desc->fragment_name, 0, &pl->fragment, error, sizeof error, &pl->desc))) {
+        fprintf(stderr, "[metal-gl] shader translation of %s/%s failed: %s\n", a->desc->vertex_name,
                 a->desc->fragment_name, error);
         if (getenv("LUNARIA_TRACE_METAL")) fprintf(stderr, "---- vertex library\n%s\n---- fragment library\n%s\n----\n", vl->u.library->source, fl ? fl->u.library->source : "");
+        msl_stage_free(&pl->vertex);
+        msl_stage_free(&pl->fragment);
         free(pl);
         return -1;
     }
     GLuint vs = compile_shader(GL_VERTEX_SHADER, pl->vertex.glsl, a->desc->vertex_name);
     GLuint fs = fl ? compile_shader(GL_FRAGMENT_SHADER, pl->fragment.glsl, a->desc->fragment_name) :
                      compile_shader(GL_FRAGMENT_SHADER, "#version 320 es\nprecision mediump float;\nvoid main(){}\n", "empty");
-    if (!vs || !fs) { free(pl); return -1; }
+    if (!vs || !fs) {
+        if (vs) glDeleteShader(vs);
+        if (fs) glDeleteShader(fs);
+        msl_stage_free(&pl->vertex);
+        msl_stage_free(&pl->fragment);
+        free(pl);
+        return -1;
+    }
     pl->program = glCreateProgram();
     glAttachShader(pl->program, vs);
     glAttachShader(pl->program, fs);
@@ -678,6 +755,8 @@ static int job_pipeline_create(void *p)
         glGetProgramInfoLog(pl->program, sizeof log, NULL, log);
         fprintf(stderr, "[metal-gl] link of %s/%s failed:\n%s\n", a->desc->vertex_name, a->desc->fragment_name, log);
         glDeleteProgram(pl->program);
+        msl_stage_free(&pl->vertex);
+        msl_stage_free(&pl->fragment);
         free(pl);
         return -1;
     }
@@ -751,7 +830,7 @@ static struct {
     int has_scissor;
     unsigned cull, winding;
     unsigned stencil_ref[2];
-    int in_pass;
+    int in_pass, separate_aspects;
     unsigned pass_width, pass_height;
     unsigned color_count;
     struct ios_metal_pass pass;
@@ -781,6 +860,22 @@ static GLenum stencil_op(unsigned o)
 
 static double bits_double(uint64_t w) { double d; memcpy(&d, &w, 8); return d; }
 
+/* Copy only the aspect whose Metal load/store action preserves contents. */
+static void copy_pass_aspect(struct texture *t, GLenum mask, int store)
+{
+    GLenum target=store ? GL_DRAW_FRAMEBUFFER : GL_READ_FRAMEBUFFER;
+    GLenum point=mask==GL_DEPTH_BUFFER_BIT ? GL_DEPTH_ATTACHMENT : GL_STENCIL_ATTACHMENT;
+    GLenum none=GL_NONE;
+    glBindFramebuffer(target,aspect_fbo);
+    attach_texture(target,point,t,0,0);
+    if (store) glDrawBuffers(1,&none);
+    else glReadBuffer(GL_NONE);
+    glDisable(GL_SCISSOR_TEST);
+    glBlitFramebuffer(0,0,packed_width,packed_height,0,0,packed_width,packed_height,mask,GL_NEAREST);
+    glFramebufferTexture2D(target,point,GL_TEXTURE_2D,0,0);
+    glBindFramebuffer(target,fbo);
+}
+
 static void pass_begin(const struct ios_metal_pass *pass)
 {
     cs.pass = *pass;
@@ -807,14 +902,32 @@ static void pass_begin(const struct ios_metal_pass *pass)
     glDrawBuffers(4, draws);
     struct texture *dt = texture_of(pass->depth_texture), *st = texture_of(pass->stencil_texture);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
-    if (dt) {
+    cs.separate_aspects=dt && st && dt!=st;
+    if (cs.separate_aspects) {
+        unsigned width=dt->width<st->width ? dt->width : st->width;
+        unsigned height=dt->height<st->height ? dt->height : st->height;
+        if (width!=packed_width || height!=packed_height || dt->samples!=packed_samples) {
+            glBindRenderbuffer(GL_RENDERBUFFER,packed_ds);
+            if (dt->samples>1)
+                glRenderbufferStorageMultisample(GL_RENDERBUFFER,dt->samples,GL_DEPTH32F_STENCIL8,width,height);
+            else glRenderbufferStorage(GL_RENDERBUFFER,GL_DEPTH32F_STENCIL8,width,height);
+            packed_width=width; packed_height=height; packed_samples=dt->samples;
+        }
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER,GL_DEPTH_STENCIL_ATTACHMENT,GL_RENDERBUFFER,packed_ds);
+        if (pass->depth_load==1) copy_pass_aspect(dt,GL_DEPTH_BUFFER_BIT,0);
+        if (pass->stencil_load==1) copy_pass_aspect(st,GL_STENCIL_BUFFER_BIT,0);
+        if (!cs.pass_width) { cs.pass_width=width; cs.pass_height=height; }
+    } else if (dt) {
         attach_texture(GL_FRAMEBUFFER, dt->has_stencil ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT, dt, 0, 0);
         if (!cs.pass_width) { cs.pass_width = dt->width; cs.pass_height = dt->height; }
     }
-    if (st && st != dt) {
+    if (st && !dt) {
         attach_texture(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, st, 0, 0);
         if (!cs.pass_width) { cs.pass_width = st->width; cs.pass_height = st->height; }
     }
+    TRACE("pass color %llu depth %llu stencil %llu %ux%u status %#x\n",
+          (unsigned long long)pass->color[0].texture,(unsigned long long)pass->depth_texture,
+          (unsigned long long)pass->stencil_texture,cs.pass_width,cs.pass_height,glCheckFramebufferStatus(GL_FRAMEBUFFER));
     glDisable(GL_SCISSOR_TEST);
     glViewport(0, 0, cs.pass_width, cs.pass_height);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -833,7 +946,7 @@ static void pass_begin(const struct ios_metal_pass *pass)
     }
     if (dt && pass->depth_load == 2) {
         GLfloat d = (float)pass->depth_clear;
-        if (dt->has_stencil && pass->stencil_load == 2) glClearBufferfi(GL_DEPTH_STENCIL, 0, d, (GLint)pass->stencil_clear);
+        if (st && pass->stencil_load == 2) glClearBufferfi(GL_DEPTH_STENCIL, 0, d, (GLint)pass->stencil_clear);
         else glClearBufferfv(GL_DEPTH, 0, &d);
     } else if (st && pass->stencil_load == 2) {
         GLint s = (GLint)pass->stencil_clear;
@@ -845,6 +958,12 @@ static void pass_end(void)
 {
     if (!cs.in_pass) return;
     cs.in_pass = 0;
+    if (cs.separate_aspects) {
+        if (cs.pass.depth_store==1 || cs.pass.depth_store==3)
+            copy_pass_aspect(texture_of(cs.pass.depth_texture),GL_DEPTH_BUFFER_BIT,1);
+        if (cs.pass.stencil_store==1 || cs.pass.stencil_store==3)
+            copy_pass_aspect(texture_of(cs.pass.stencil_texture),GL_STENCIL_BUFFER_BIT,1);
+    }
     for (int i = 0; i < 4; i++) {
         const struct ios_metal_pass_color *c = &cs.pass.color[i];
         struct texture *src = cs.color_texture[i], *dst = texture_of(c->resolve);
@@ -1065,6 +1184,8 @@ static void exec_draw_indexed(const uint64_t *w)
     GLenum type = w[2] ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
     glDrawElementsInstancedBaseVertex(primitive((unsigned)w[0]), (GLsizei)w[1], type, (const void *)at,
                                       (GLsizei)w[5], (GLint)(int64_t)w[6]);
+    TRACE("indexed %s count %llu instances %llu GL error %#x\n",pl->desc.vertex_name,
+          (unsigned long long)w[1],(unsigned long long)w[5],glGetError());
 }
 
 static void exec_blit_texture(const uint64_t *w)
@@ -1292,15 +1413,6 @@ int64_t ios_metal_call(uint64_t op, uint64_t block)
         if (!words) return -1;
         struct submit_args a = {words, w[1], w[2]};
         return on_gl(job_submit, &a);
-    }
-    case MTL_INPUT_POLL: {
-        arm_exec_pause_poll(); /* the host window's events (mouse, menu, close) are pumped once per frame, as on Android */
-        struct ios_metal_touch *t = arm_exec_a64_image_pointer(block, sizeof *t, 2);
-        int action;
-        if (!t || !arm_exec_touch_poll(&action, &t->x, &t->y)) return 0;
-        TRACE("pointer %d at %.0f,%.0f\n", action, t->x, t->y);
-        t->action = action;
-        return 1;
     }
     case MTL_RELEASE: {
         struct release_args a = {w[0], w[1]};
@@ -1622,6 +1734,7 @@ struct tr {
     int out_sidx, in_sidx;
     int tex_shadow[16], tex_sampler[16], tex_used[16], tex_kind[16];
     char tex_name[16][48];
+    const struct ios_metal_constants *constants;       /* the function constants the entry point is specialised with */
     int in_main;
     int ret_plain;
     struct ty ret_ty;
@@ -1661,8 +1774,8 @@ static const char *tk(struct tr *t) { return t->pos < t->lx.n ? t->lx.t[t->pos].
 static int tk_kind(struct tr *t) { return t->pos < t->lx.n ? t->lx.t[t->pos].kind : TK_END; }
 static const char *tk_at(struct tr *t, size_t k) { return t->pos + k < t->lx.n ? t->lx.t[t->pos + k].s : ""; }
 static int is(struct tr *t, const char *s) { return t->pos < t->lx.n && !strcmp(t->lx.t[t->pos].s, s); }
-static int accept(struct tr *t, const char *s) { if (is(t, s)) { t->pos++; return 1; } return 0; }
-static void expect(struct tr *t, const char *s) { if (!accept(t, s)) fail(t, "expected '%s'", s); }
+static int accept_token(struct tr *t, const char *s) { if (is(t, s)) { t->pos++; return 1; } return 0; }
+static void expect(struct tr *t, const char *s) { if (!accept_token(t, s)) fail(t, "expected '%s'", s); }
 static char *ident(struct tr *t)
 {
     if (tk_kind(t) != TK_ID) fail(t, "identifier expected");
@@ -1673,15 +1786,15 @@ static char *ident(struct tr *t)
 static int scalar_base(const char *s, int *bits)
 {
     *bits = 32;
-    if (!strcmp(s, "float")) return B_FLOAT;
-    if (!strcmp(s, "half")) { *bits = 16; return B_FLOAT; }
-    if (!strcmp(s, "int")) return B_INT;
-    if (!strcmp(s, "uint")) return B_UINT;
-    if (!strcmp(s, "short")) { *bits = 16; return B_INT; }
-    if (!strcmp(s, "ushort")) { *bits = 16; return B_UINT; }
-    if (!strcmp(s, "char")) { *bits = 8; return B_INT; }
-    if (!strcmp(s, "uchar")) { *bits = 8; return B_UINT; }
-    if (!strcmp(s, "bool")) { *bits = 8; return B_BOOL; }
+    if (luna_streq(s, "float")) return B_FLOAT;
+    if (luna_streq(s, "half")) { *bits = 16; return B_FLOAT; }
+    if (luna_streq(s, "int")) return B_INT;
+    if (luna_streq(s, "uint")) return B_UINT;
+    if (luna_streq(s, "short")) { *bits = 16; return B_INT; }
+    if (luna_streq(s, "ushort")) { *bits = 16; return B_UINT; }
+    if (luna_streq(s, "char")) { *bits = 8; return B_INT; }
+    if (luna_streq(s, "uchar")) { *bits = 8; return B_UINT; }
+    if (luna_streq(s, "bool")) { *bits = 8; return B_BOOL; }
     return -1;
 }
 
@@ -1689,7 +1802,11 @@ static int scalar_base(const char *s, int *bits)
 static int builtin_type(const char *name, struct ty *out)
 {
     struct ty r = mk(B_VOID, 1);
-    if (!strcmp(name, "void")) { *out = r; return 1; }
+    if (luna_streq(name, "void")) { *out = r; return 1; }
+    static const char *const sized[][2] = {{"uint32_t", "uint"}, {"int32_t", "int"}, {"uint16_t", "ushort"},
+                                           {"int16_t", "short"}, {"uint8_t", "uchar"}, {"int8_t", "char"}};
+    for (unsigned i = 0; i < sizeof sized / sizeof *sized; i++)
+        if (!strcmp(name, sized[i][0])) name = sized[i][1];
     if (!strncmp(name, "packed_", 7)) { r.packed = 1; name += 7; }
     char base[16];
     size_t n = 0;
@@ -1715,19 +1832,19 @@ static struct sdef *struct_find(struct tr *t, const char *name)
 
 static int is_qualifier(const char *s)
 {
-    return !strcmp(s, "const") || !strcmp(s, "constant") || !strcmp(s, "device") || !strcmp(s, "thread") ||
-           !strcmp(s, "threadgroup") || !strcmp(s, "static") || !strcmp(s, "constexpr") || !strcmp(s, "volatile");
+    return luna_streq(s, "const") || luna_streq(s, "constant") || luna_streq(s, "device") || luna_streq(s, "thread") ||
+           luna_streq(s, "threadgroup") || luna_streq(s, "static") || luna_streq(s, "constexpr") || luna_streq(s, "volatile");
 }
 
 static int texture_kind(const char *s)
 {
-    if (!strcmp(s, "texture2d")) return TX_2D;
-    if (!strcmp(s, "texture3d")) return TX_3D;
-    if (!strcmp(s, "texturecube")) return TX_CUBE;
-    if (!strcmp(s, "texture2d_array")) return TX_2DARRAY;
-    if (!strcmp(s, "depth2d")) return TX_DEPTH2D;
-    if (!strcmp(s, "depthcube")) return TX_DEPTHCUBE;
-    if (!strcmp(s, "depth2d_array")) return TX_DEPTH2DARRAY;
+    if (luna_streq(s, "texture2d")) return TX_2D;
+    if (luna_streq(s, "texture3d")) return TX_3D;
+    if (luna_streq(s, "texturecube")) return TX_CUBE;
+    if (luna_streq(s, "texture2d_array")) return TX_2DARRAY;
+    if (luna_streq(s, "depth2d")) return TX_DEPTH2D;
+    if (luna_streq(s, "depthcube")) return TX_DEPTHCUBE;
+    if (luna_streq(s, "depth2d_array")) return TX_DEPTH2DARRAY;
     return 0;
 }
 
@@ -1739,7 +1856,7 @@ static int is_type_start(struct tr *t)
     if (is_qualifier(s)) return 1;
     if (builtin_type(s, &tmp)) return 1;
     if (struct_find(t, s)) return 1;
-    return texture_kind(s) || !strcmp(s, "sampler");
+    return texture_kind(s) || luna_streq(s, "sampler");
 }
 
 struct tqual { int constant, device, thread; };
@@ -1764,10 +1881,10 @@ static int parse_type(struct tr *t, struct ty *ty, struct tqual *q)
         t->pos++;
         *ty = mk(B_TEX, 1);
         ty->tk = kind;
-        if (accept(t, "<")) { int depth = 1; while (depth && t->pos < t->lx.n) { if (is(t, "<")) depth++; if (is(t, ">")) depth--; t->pos++; } }
+        if (accept_token(t, "<")) { int depth = 1; while (depth && t->pos < t->lx.n) { if (is(t, "<")) depth++; if (is(t, ">")) depth--; t->pos++; } }
         return 1;
     }
-    if (!strcmp(s, "sampler")) { t->pos++; *ty = mk(B_SAMPLER, 1); return 1; }
+    if (luna_streq(s, "sampler")) { t->pos++; *ty = mk(B_SAMPLER, 1); return 1; }
     return 0;
 }
 
@@ -1947,8 +2064,8 @@ static struct ex compare(struct tr *t, const char *op, struct ex a, struct ex b)
     if (n == 1) return ev(xs(t, "(%s %s %s)", a.s, op, b.s), mk(B_BOOL, 1));
     if (a.t.n == 1) a = ev(xs(t, "%s(%s)", ty_name(t, mk(base, n)), a.s), mk(base, n));
     if (b.t.n == 1) b = ev(xs(t, "%s(%s)", ty_name(t, mk(base, n)), b.s), mk(base, n));
-    const char *fn = !strcmp(op, "<") ? "lessThan" : !strcmp(op, ">") ? "greaterThan" : !strcmp(op, "<=") ? "lessThanEqual" :
-                     !strcmp(op, ">=") ? "greaterThanEqual" : !strcmp(op, "==") ? "equal" : "notEqual";
+    const char *fn = luna_streq(op, "<") ? "lessThan" : luna_streq(op, ">") ? "greaterThan" : luna_streq(op, "<=") ? "lessThanEqual" :
+                     luna_streq(op, ">=") ? "greaterThanEqual" : luna_streq(op, "==") ? "equal" : "notEqual";
     return ev(xs(t, "%s(%s, %s)", fn, a.s, b.s), mk(B_BOOL, n));
 }
 
@@ -1960,7 +2077,7 @@ static struct ex parse_args_list(struct tr *t, struct ex *args, int *count, int 
         do {
             if (*count >= max) fail(t, "too many arguments");
             args[(*count)++] = parse_assign(t);
-        } while (accept(t, ","));
+        } while (accept_token(t, ","));
     }
     expect(t, ")");
     return ev(NULL, mk(B_VOID, 1));
@@ -2012,18 +2129,18 @@ static struct ex call_builtin(struct tr *t, const char *name)
     int n;
     parse_args_list(t, a, &n, 8);
     for (int i = 0; i < n; i++) if (a[i].s && a[i].s[0] != '\1') a[i] = val(t, a[i]);
-    if (!strcmp(name, "saturate")) {
+    if (luna_streq(name, "saturate")) {
         a[0] = conv(t, a[0], B_FLOAT);
         return ev(xs(t, "clamp(%s, 0.0, 1.0)", a[0].s), a[0].t);
     }
-    if (!strcmp(name, "fmod")) {
+    if (luna_streq(name, "fmod")) {
         unify(t, a, 2);
         struct ty r = mk(B_FLOAT, max_n(a, 2));
         return ev(xs(t, "(%s - %s * trunc(%s / %s))", a[0].s, a[1].s, a[0].s, a[1].s), r);
     }
-    if (!strcmp(name, "isfinite")) return ev(xs(t, "(!isnan(%s) && !isinf(%s))", a[0].s, a[0].s), mk(B_BOOL, 1));
-    if (!strcmp(name, "length_squared")) return ev(xs(t, "dot(%s, %s)", a[0].s, a[0].s), mk(B_FLOAT, 1));
-    if (!strcmp(name, "select")) {
+    if (luna_streq(name, "isfinite")) return ev(xs(t, "(!isnan(%s) && !isinf(%s))", a[0].s, a[0].s), mk(B_BOOL, 1));
+    if (luna_streq(name, "length_squared")) return ev(xs(t, "dot(%s, %s)", a[0].s, a[0].s), mk(B_FLOAT, 1));
+    if (luna_streq(name, "select")) {
         a[0] = val(t, a[0]); a[1] = val(t, a[1]);
         struct ex sel[2] = {a[0], a[1]};
         unify(t, sel, 2);
@@ -2033,8 +2150,8 @@ static struct ex call_builtin(struct tr *t, const char *name)
         r.n = sel[0].t.n > sel[1].t.n ? sel[0].t.n : sel[1].t.n;
         return ev(xs(t, "mix(%s, %s, %s)", sel[0].s, sel[1].s, c.s), r);
     }
-    if (!strcmp(name, "level") || !strcmp(name, "bias") || !strcmp(name, "gradient2d") || !strcmp(name, "gradientcube") ||
-        !strcmp(name, "gradient3d") || !strcmp(name, "min_lod_clamp")) {
+    if (luna_streq(name, "level") || luna_streq(name, "bias") || luna_streq(name, "gradient2d") || luna_streq(name, "gradientcube") ||
+        luna_streq(name, "gradient3d") || luna_streq(name, "min_lod_clamp")) {
         struct sb b = {0};
         sb_printf(&b, "\1%s", name);
         for (int i = 0; i < n; i++) sb_printf(&b, "\2%s", conv(t, a[i], B_FLOAT).s);
@@ -2042,8 +2159,8 @@ static struct ex call_builtin(struct tr *t, const char *name)
         free(b.p);
         return r;
     }
-    if (!strcmp(name, "popcount")) return ev(xs(t, "uint(bitCount(%s))", a[0].s), mk(B_UINT, a[0].t.n));
-    if (!strcmp(name, "mulhi") || !strcmp(name, "ctz") || !strcmp(name, "clz")) fail(t, "unsupported builtin '%s'", name);
+    if (luna_streq(name, "popcount")) return ev(xs(t, "uint(bitCount(%s))", a[0].s), mk(B_UINT, a[0].t.n));
+    if (luna_streq(name, "mulhi") || luna_streq(name, "ctz") || luna_streq(name, "clz")) fail(t, "unsupported builtin '%s'", name);
     for (int i = 0; builtins[i].msl; i++) {
         if (strcmp(builtins[i].msl, name)) continue;
         switch (builtins[i].kind) {
@@ -2053,21 +2170,21 @@ static struct ex call_builtin(struct tr *t, const char *name)
         case F_BINARY: case F_TERNARY: {
             int count = builtins[i].kind == F_BINARY ? 2 : 3;
             if (n < count) fail(t, "too few arguments to '%s'", name);
-            if (!strcmp(name, "mix") && a[2].t.base == B_BOOL) {
+            if (luna_streq(name, "mix") && a[2].t.base == B_BOOL) {
                 struct ex m[2] = {a[0], a[1]};
                 unify(t, m, 2);
                 a[0] = m[0]; a[1] = m[1];
             } else unify(t, a, count);
-            if (!strcmp(name, "fma") || !strcmp(name, "pow") || !strcmp(name, "atan2") || !strcmp(name, "cross") ||
-                !strcmp(name, "reflect") || (!strcmp(name, "mix") && a[2].t.base != B_BOOL)) {
-                int width = max_n(a, count), from = !strcmp(name, "mix") ? 2 : count;
+            if (luna_streq(name, "fma") || luna_streq(name, "pow") || luna_streq(name, "atan2") || luna_streq(name, "cross") ||
+                luna_streq(name, "reflect") || (luna_streq(name, "mix") && a[2].t.base != B_BOOL)) {
+                int width = max_n(a, count), from = luna_streq(name, "mix") ? 2 : count;
                 for (int k = 0; k < from; k++)
                     if (a[k].t.n == 1 && width > 1)
                         a[k] = ev(xs(t, "%s(%s)", ty_name(t, mk(a[k].t.base, width)), a[k].s), mk(a[k].t.base, width));
             }
             struct ty r = a[0].t;
             r.n = max_n(a, count);
-            if (!strcmp(name, "step")) r = a[1].t;
+            if (luna_streq(name, "step")) r = a[1].t;
             return join_args(t, builtins[i].glsl, a, count, r);
         }
         case F_SCALAR: {
@@ -2105,11 +2222,11 @@ static struct ex parse_primary(struct tr *t)
         if (is_uint) return ev(xs(t, "%su", buf), mk(B_UINT, 1));
         return ev(xs(t, "%s", buf), mk(B_INT, 1));
     }
-    if (accept(t, "(")) {
+    if (accept_token(t, "(")) {
         /* A C-style cast or a parenthesised expression. */
         size_t save = t->pos;
         struct ty ty;
-        if (is_type_start(t) && parse_type(t, &ty, NULL) && accept(t, ")")) {
+        if (is_type_start(t) && parse_type(t, &ty, NULL) && accept_token(t, ")")) {
             struct ex v = conv(t, parse_ternary(t), ty.base);
             if (v.t.n != ty.n && v.t.n == 1) return ev(xs(t, "%s(%s)", ty_name(t, ty), v.s), ty);
             return v;
@@ -2123,7 +2240,7 @@ static struct ex parse_primary(struct tr *t)
     if (tk_kind(t) != TK_ID) fail(t, "expression expected");
     const char *name = tk(t);
     /* as_type<T>(x) */
-    if (!strcmp(name, "as_type")) {
+    if (luna_streq(name, "as_type")) {
         t->pos++;
         expect(t, "<");
         struct ty to;
@@ -2154,7 +2271,7 @@ static struct ex parse_primary(struct tr *t)
         if (n == 1 && ty.n == 1 && !ty.cols) return ev(xs(t, "%s(%s)", ty_name(t, ty), a[0].s), ty);
         return join_args(t, ty_name(t, ty), a, n, ty);
     }
-    if (!strcmp(name, "true") || !strcmp(name, "false")) { t->pos++; return ev(xs(t, "%s", name), mk(B_BOOL, 1)); }
+    if (luna_streq(name, "true") || luna_streq(name, "false")) { t->pos++; return ev(xs(t, "%s", name), mk(B_BOOL, 1)); }
     struct sym *s = sym_find(t, name);
     if (s) {
         t->pos++;
@@ -2189,7 +2306,7 @@ static struct ex parse_primary(struct tr *t)
     }
     if (!strcmp(tk_at(t, 1), "(")) {
         t->pos++;
-        if (!strcmp(name, "discard_fragment")) { expect(t, "("); expect(t, ")"); return ev(xs(t, "discard"), mk(B_VOID, 1)); }
+        if (luna_streq(name, "discard_fragment")) { expect(t, "("); expect(t, ")"); return ev(xs(t, "discard"), mk(B_VOID, 1)); }
         return call_builtin(t, name);
     }
     fail(t, "undeclared identifier '%s'", name);
@@ -2223,7 +2340,7 @@ static struct ex parse_postfix(struct tr *t)
 {
     struct ex e = parse_primary(t);
     for (;;) {
-        if (accept(t, ".")) {
+        if (accept_token(t, ".")) {
             const char *name = ident(t);
             if (e.bufref && e.t.base == B_STRUCT && !e.t.arr) {
                 struct sdef *sd = &t->structs[e.t.sidx];
@@ -2311,11 +2428,11 @@ static struct ex parse_unary(struct tr *t)
     if (is(t, "-") || is(t, "+") || is(t, "!") || is(t, "~")) {
         const char *op = t->lx.t[t->pos++].s;
         struct ex e = val(t, parse_unary(t));
-        if (!strcmp(op, "!")) {
+        if (luna_streq(op, "!")) {
             if (e.t.base != B_BOOL) e = to_bool(t, e);
             return ev(xs(t, e.t.n > 1 ? "not(%s)" : "(!%s)", e.s), e.t);
         }
-        if (!strcmp(op, "+")) return e;
+        if (luna_streq(op, "+")) return e;
         return ev(xs(t, "(%s%s)", op, e.s), e.t);
     }
     if (is(t, "++") || is(t, "--")) {
@@ -2328,16 +2445,16 @@ static struct ex parse_unary(struct tr *t)
 
 static int binary_prec(const char *op)
 {
-    if (!strcmp(op, "||")) return 1;
-    if (!strcmp(op, "&&")) return 2;
-    if (!strcmp(op, "|")) return 3;
-    if (!strcmp(op, "^")) return 4;
-    if (!strcmp(op, "&")) return 5;
-    if (!strcmp(op, "==") || !strcmp(op, "!=")) return 6;
-    if (!strcmp(op, "<") || !strcmp(op, ">") || !strcmp(op, "<=") || !strcmp(op, ">=")) return 7;
-    if (!strcmp(op, "<<") || !strcmp(op, ">>")) return 8;
-    if (!strcmp(op, "+") || !strcmp(op, "-")) return 9;
-    if (!strcmp(op, "*") || !strcmp(op, "/") || !strcmp(op, "%")) return 10;
+    if (luna_streq(op, "||")) return 1;
+    if (luna_streq(op, "&&")) return 2;
+    if (luna_streq(op, "|")) return 3;
+    if (luna_streq(op, "^")) return 4;
+    if (luna_streq(op, "&")) return 5;
+    if (luna_streq(op, "==") || luna_streq(op, "!=")) return 6;
+    if (luna_streq(op, "<") || luna_streq(op, ">") || luna_streq(op, "<=") || luna_streq(op, ">=")) return 7;
+    if (luna_streq(op, "<<") || luna_streq(op, ">>")) return 8;
+    if (luna_streq(op, "+") || luna_streq(op, "-")) return 9;
+    if (luna_streq(op, "*") || luna_streq(op, "/") || luna_streq(op, "%")) return 10;
     return 0;
 }
 
@@ -2374,7 +2491,7 @@ static struct ex parse_binary(struct tr *t, int min_prec)
 static struct ex parse_ternary(struct tr *t)
 {
     struct ex c = parse_binary(t, 1);
-    if (!accept(t, "?")) return c;
+    if (!accept_token(t, "?")) return c;
     c = to_bool(t, c);
     struct ex a = val(t, parse_assign(t));
     expect(t, ":");
@@ -2389,15 +2506,15 @@ static struct ex parse_assign(struct tr *t)
     struct ex l = parse_ternary(t);
     if (tk_kind(t) == TK_PUNCT) {
         const char *op = tk(t);
-        if (!strcmp(op, "=") || !strcmp(op, "+=") || !strcmp(op, "-=") || !strcmp(op, "*=") || !strcmp(op, "/=") ||
-            !strcmp(op, "%=") || !strcmp(op, "&=") || !strcmp(op, "|=") || !strcmp(op, "^=") || !strcmp(op, "<<=") ||
-            !strcmp(op, ">>=")) {
+        if (luna_streq(op, "=") || luna_streq(op, "+=") || luna_streq(op, "-=") || luna_streq(op, "*=") || luna_streq(op, "/=") ||
+            luna_streq(op, "%=") || luna_streq(op, "&=") || luna_streq(op, "|=") || luna_streq(op, "^=") || luna_streq(op, "<<=") ||
+            luna_streq(op, ">>=")) {
             t->pos++;
             l = val(t, l);
             struct ex r = val(t, parse_assign(t));
             if (l.t.base <= B_FLOAT && l.t.base >= B_BOOL && !l.t.cols) {
                 r = conv(t, r, l.t.base);
-                if (r.t.n == 1 && l.t.n > 1 && !strcmp(op, "=")) r = ev(xs(t, "%s(%s)", ty_name(t, l.t), r.s), l.t);
+                if (r.t.n == 1 && l.t.n > 1 && luna_streq(op, "=")) r = ev(xs(t, "%s(%s)", ty_name(t, l.t), r.s), l.t);
             }
             return ev(xs(t, "%s %s %s", l.s, op, r.s), l.t);
         }
@@ -2448,12 +2565,12 @@ static struct ex parse_texture_method(struct tr *t, struct ex tex, const char *m
     int array = kind == TX_2DARRAY || kind == TX_DEPTH2DARRAY;
     int dims = (kind == TX_3D || kind == TX_CUBE || kind == TX_DEPTHCUBE) ? 3 : 2;
     const char *T = ts->glsl;
-    if (!strcmp(method, "get_width") || !strcmp(method, "get_height") || !strcmp(method, "get_depth")) {
+    if (luna_streq(method, "get_width") || luna_streq(method, "get_height") || luna_streq(method, "get_depth")) {
         int level = n > 0 ? 1 : 0;
-        const char *c = !strcmp(method, "get_width") ? "x" : !strcmp(method, "get_height") ? "y" : "z";
+        const char *c = luna_streq(method, "get_width") ? "x" : luna_streq(method, "get_height") ? "y" : "z";
         return ev(xs(t, "uint(textureSize(%s, %s).%s)", T, level ? conv(t, a[0], B_INT).s : "0", c), mk(B_UINT, 1));
     }
-    if (!strcmp(method, "read")) {
+    if (luna_streq(method, "read")) {
         struct ex c = conv(t, a[0], B_INT);
         int idx = 1;
         const char *coord = c.s;
@@ -2461,7 +2578,7 @@ static struct ex parse_texture_method(struct tr *t, struct ex tex, const char *m
         const char *lod = n > idx ? conv(t, a[idx], B_INT).s : "0";
         return ev(xs(t, "texelFetch(%s, %s, %s)%s", T, coord, lod, depth ? ".x" : ""), depth ? mk(B_FLOAT, 1) : mk(B_FLOAT, 4));
     }
-    int compare = !strcmp(method, "sample_compare");
+    int compare = luna_streq(method, "sample_compare");
     if (!compare && strcmp(method, "sample")) fail(t, "unsupported texture method '%s'", method);
     if (n < 2) fail(t, "too few texture arguments");
     if (a[0].sym >= 0 && t->syms[a[0].sym].kind == S_SAMPLER && t->tex_sampler[ti] == 0)
@@ -2496,7 +2613,16 @@ static struct ex parse_texture_method(struct tr *t, struct ex tex, const char *m
 }
 
 /* ---- attributes ---- */
-struct attrs { int attr, flat; long value; char user[64]; int bind; };
+struct attrs { int attr, flat; long value; char user[64]; int bind; int has_constant, constant; };
+
+/* The value a function constant was specialised with; one that was not set reads as zero. */
+static uint64_t constant_bits(struct tr *t, int index)
+{
+    const struct ios_metal_constants *c = t->constants;
+    for (unsigned i = 0; c && i < c->count; i++)
+        if ((int)c->item[i].index == index) return c->item[i].value;
+    return 0;
+}
 
 static void parse_attrs(struct tr *t, struct attrs *a)
 {
@@ -2507,7 +2633,7 @@ static void parse_attrs(struct tr *t, struct attrs *a)
             if (is(t, "]")) { t->pos++; expect(t, "]"); break; }
             const char *name = ident(t);
             char arg[96] = "";
-            if (accept(t, "(")) {
+            if (accept_token(t, "(")) {
                 int depth = 1;
                 while (depth && t->pos < t->lx.n) {
                     if (is(t, "(")) depth++;
@@ -2519,25 +2645,26 @@ static void parse_attrs(struct tr *t, struct attrs *a)
             const char *digits = arg;
             while (*digits && !isdigit((unsigned char)*digits)) digits++;
             long number = *digits ? strtol(digits, NULL, 10) : 0;
-            if (!strcmp(name, "attribute")) { a->attr = A_ATTRIBUTE; a->value = number; }
-            else if (!strcmp(name, "user")) { a->attr = A_USER; snprintf(a->user, sizeof a->user, "%s", arg); }
-            else if (!strcmp(name, "position")) a->attr = A_POSITION;
-            else if (!strcmp(name, "color")) { a->attr = A_COLOR; a->value = number; }
-            else if (!strcmp(name, "depth")) a->attr = A_DEPTH;
-            else if (!strcmp(name, "point_size")) a->attr = A_POINT_SIZE;
-            else if (!strcmp(name, "clip_distance")) a->attr = A_CLIP;
-            else if (!strcmp(name, "vertex_id")) a->attr = A_VERTEX_ID;
-            else if (!strcmp(name, "instance_id")) a->attr = A_INSTANCE_ID;
-            else if (!strcmp(name, "front_facing")) a->attr = A_FRONT_FACING;
-            else if (!strcmp(name, "base_instance")) a->attr = A_BASE_INSTANCE;
-            else if (!strcmp(name, "base_vertex")) a->attr = A_BASE_VERTEX;
-            else if (!strcmp(name, "sample_id")) a->attr = A_SAMPLE_ID;
-            else if (!strcmp(name, "buffer")) { a->attr = A_BUFFER; a->bind = (int)number; }
-            else if (!strcmp(name, "texture")) { a->attr = A_TEXTURE; a->bind = (int)number; }
-            else if (!strcmp(name, "sampler")) { a->attr = A_SAMPLER; a->bind = (int)number; }
-            else if (!strcmp(name, "stage_in")) a->attr = A_STAGE_IN;
-            else if (!strcmp(name, "flat")) a->flat = 1;
-            accept(t, ",");
+            if (luna_streq(name, "attribute")) { a->attr = A_ATTRIBUTE; a->value = number; }
+            else if (luna_streq(name, "user")) { a->attr = A_USER; snprintf(a->user, sizeof a->user, "%s", arg); }
+            else if (luna_streq(name, "position")) a->attr = A_POSITION;
+            else if (luna_streq(name, "color")) { a->attr = A_COLOR; a->value = number; }
+            else if (luna_streq(name, "depth")) a->attr = A_DEPTH;
+            else if (luna_streq(name, "point_size")) a->attr = A_POINT_SIZE;
+            else if (luna_streq(name, "clip_distance")) a->attr = A_CLIP;
+            else if (luna_streq(name, "vertex_id")) a->attr = A_VERTEX_ID;
+            else if (luna_streq(name, "instance_id")) a->attr = A_INSTANCE_ID;
+            else if (luna_streq(name, "front_facing")) a->attr = A_FRONT_FACING;
+            else if (luna_streq(name, "base_instance")) a->attr = A_BASE_INSTANCE;
+            else if (luna_streq(name, "base_vertex")) a->attr = A_BASE_VERTEX;
+            else if (luna_streq(name, "sample_id")) a->attr = A_SAMPLE_ID;
+            else if (luna_streq(name, "buffer")) { a->attr = A_BUFFER; a->bind = (int)number; }
+            else if (luna_streq(name, "texture")) { a->attr = A_TEXTURE; a->bind = (int)number; }
+            else if (luna_streq(name, "sampler")) { a->attr = A_SAMPLER; a->bind = (int)number; }
+            else if (luna_streq(name, "stage_in")) a->attr = A_STAGE_IN;
+            else if (luna_streq(name, "flat")) a->flat = 1;
+            else if (luna_streq(name, "function_constant")) { a->has_constant = 1; a->constant = (int)number; }
+            accept_token(t, ",");
         }
     }
 }
@@ -2559,18 +2686,18 @@ static void parse_declaration(struct tr *t, struct sb *o, int global)
     for (size_t p = t->pos; p < t->lx.n && tk_kind(t) == TK_ID; p++) {
         const char *s = t->lx.t[p].s;
         if (!is_qualifier(s)) break;
-        if (!strcmp(s, "constant") || !strcmp(s, "constexpr") || !strcmp(s, "const")) is_const = 1;
+        if (luna_streq(s, "constant") || luna_streq(s, "constexpr") || luna_streq(s, "const")) is_const = 1;
     }
     struct ty ty;
     if (!parse_type(t, &ty, &q)) fail(t, "type expected");
     do {
         struct ty y = ty;
-        accept(t, "&");
+        accept_token(t, "&");
         const char *name = ident(t);
         int unsized = 0;
         while (is(t, "[") && strcmp(tk_at(t, 1), "[")) {
             t->pos++;
-            if (accept(t, "]")) unsized = 1;
+            if (accept_token(t, "]")) unsized = 1;
             else { y.arr = const_int(t); expect(t, "]"); }
         }
         struct attrs at;
@@ -2585,8 +2712,15 @@ static void parse_declaration(struct tr *t, struct sb *o, int global)
             fail(t, "local variables of structure type are not supported");
         }
         char *init = NULL;
-        if (accept(t, "=")) {
-            if (accept(t, "{")) {
+        if (at.has_constant) {                              /* constant T name [[function_constant(N)]]; */
+            uint64_t bits = constant_bits(t, at.constant);
+            float f;
+            memcpy(&f, &bits, sizeof f);
+            init = y.base == B_BOOL ? xs(t, "%s", bits & 255 ? "true" : "false") :
+                   y.base == B_FLOAT ? xs(t, "float(%.9g)", f) :
+                   y.base == B_UINT ? xs(t, "%uu", (unsigned)bits) : xs(t, "%d", (int)bits);
+        } else if (accept_token(t, "=")) {
+            if (accept_token(t, "{")) {
                 struct sb b = {0};
                 int count = 0;
                 struct ty el = y;
@@ -2598,7 +2732,7 @@ static void parse_declaration(struct tr *t, struct sb *o, int global)
                     if (e.t.base != el.base && rank_of(e.t.base) >= 0) e = conv(t, e, el.base);
                     sb_printf(&items, "%s%s", count ? ", " : "", e.s);
                     count++;
-                    if (!accept(t, ",")) break;
+                    if (!accept_token(t, ",")) break;
                 }
                 expect(t, "}");
                 if (unsized || !y.arr) y.arr = count;
@@ -2621,7 +2755,7 @@ static void parse_declaration(struct tr *t, struct sb *o, int global)
         if (y.arr > 0) snprintf(dims, sizeof dims, "[%d]", y.arr);
         sb_printf(o, "%s%s %s%s%s%s;\n", is_const && (init || global) ? "const " : "", ty_name(t, el), s->glsl, dims,
                   init ? " = " : "", init ? init : "");
-    } while (accept(t, ","));
+    } while (accept_token(t, ","));
     expect(t, ";");
 }
 
@@ -2633,8 +2767,8 @@ static void epilogue(struct tr *t, struct sb *o)
 
 static void stmt(struct tr *t, struct sb *o)
 {
-    if (accept(t, ";")) return;
-    if (accept(t, "{")) {
+    if (accept_token(t, ";")) return;
+    if (accept_token(t, "{")) {
         sb_puts(o, "{\n");
         scope_push(t);
         while (!is(t, "}")) {
@@ -2646,7 +2780,7 @@ static void stmt(struct tr *t, struct sb *o)
         sb_puts(o, "}\n");
         return;
     }
-    if (accept(t, "if")) {
+    if (accept_token(t, "if")) {
         expect(t, "(");
         struct ex c = to_bool(t, parse_assign(t));
         expect(t, ")");
@@ -2654,7 +2788,7 @@ static void stmt(struct tr *t, struct sb *o)
         scope_push(t);
         stmt(t, o);
         scope_pop(t);
-        if (accept(t, "else")) {
+        if (accept_token(t, "else")) {
             sb_puts(o, "else ");
             scope_push(t);
             stmt(t, o);
@@ -2662,7 +2796,7 @@ static void stmt(struct tr *t, struct sb *o)
         }
         return;
     }
-    if (accept(t, "for")) {
+    if (accept_token(t, "for")) {
         expect(t, "(");
         scope_push(t);
         struct sb init = {0};
@@ -2670,7 +2804,7 @@ static void stmt(struct tr *t, struct sb *o)
             parse_declaration(t, &init, 0);
             if (init.n && init.p[init.n - 2] == ';') init.p[init.n - 2] = 0; /* "...;\n" */
             else if (init.n) init.p[init.n - 1] = 0;
-        } else if (!accept(t, ";")) {
+        } else if (!accept_token(t, ";")) {
             struct ex e = val(t, parse_assign(t));
             sb_puts(&init, e.s);
             expect(t, ";");
@@ -2687,7 +2821,7 @@ static void stmt(struct tr *t, struct sb *o)
         scope_pop(t);
         return;
     }
-    if (accept(t, "while")) {
+    if (accept_token(t, "while")) {
         expect(t, "(");
         struct ex c = to_bool(t, parse_assign(t));
         expect(t, ")");
@@ -2697,7 +2831,7 @@ static void stmt(struct tr *t, struct sb *o)
         scope_pop(t);
         return;
     }
-    if (accept(t, "do")) {
+    if (accept_token(t, "do")) {
         sb_puts(o, "do ");
         scope_push(t);
         stmt(t, o);
@@ -2710,7 +2844,7 @@ static void stmt(struct tr *t, struct sb *o)
         sb_printf(o, "while (%s);\n", c.s);
         return;
     }
-    if (accept(t, "switch")) {
+    if (accept_token(t, "switch")) {
         expect(t, "(");
         struct ex c = val(t, parse_assign(t));
         expect(t, ")");
@@ -2719,8 +2853,8 @@ static void stmt(struct tr *t, struct sb *o)
         sb_puts(o, "{\n");
         scope_push(t);
         while (!is(t, "}")) {
-            if (accept(t, "case")) { struct ex v = val(t, parse_ternary(t)); expect(t, ":"); sb_printf(o, "case %s:\n", v.s); }
-            else if (accept(t, "default")) { expect(t, ":"); sb_puts(o, "default:\n"); }
+            if (accept_token(t, "case")) { struct ex v = val(t, parse_ternary(t)); expect(t, ":"); sb_printf(o, "case %s:\n", v.s); }
+            else if (accept_token(t, "default")) { expect(t, ":"); sb_puts(o, "default:\n"); }
             else stmt(t, o);
         }
         t->pos++;
@@ -2728,9 +2862,9 @@ static void stmt(struct tr *t, struct sb *o)
         sb_puts(o, "}\n");
         return;
     }
-    if (accept(t, "break")) { expect(t, ";"); sb_puts(o, "break;\n"); return; }
-    if (accept(t, "continue")) { expect(t, ";"); sb_puts(o, "continue;\n"); return; }
-    if (accept(t, "return")) {
+    if (accept_token(t, "break")) { expect(t, ";"); sb_puts(o, "break;\n"); return; }
+    if (accept_token(t, "continue")) { expect(t, ";"); sb_puts(o, "continue;\n"); return; }
+    if (accept_token(t, "return")) {
         if (t->in_main) {
             size_t save = t->pos;
             struct ty lit;
@@ -2738,13 +2872,13 @@ static void stmt(struct tr *t, struct sb *o)
                 struct ex e = conv(t, parse_assign(t), t->ret_ty.base);
                 expect(t, ";");
                 sb_printf(o, "fo_0 = %s;\n", e.s);
-            } else if (accept(t, "(") && is_type_start(t) && parse_type(t, &lit, NULL) && lit.base == B_STRUCT &&
-                       accept(t, ")") && accept(t, "{")) {
+            } else if (accept_token(t, "(") && is_type_start(t) && parse_type(t, &lit, NULL) && lit.base == B_STRUCT &&
+                       accept_token(t, ")") && accept_token(t, "{")) {
                 /* (Output){ .member = value, ... }: each member is assigned to its stage output. */
                 struct sdef *sd = &t->structs[lit.sidx];
                 for (int index = 0; !is(t, "}"); index++) {
                     struct member *m = &sd->m[index < sd->count ? index : 0];
-                    if (accept(t, ".")) {
+                    if (accept_token(t, ".")) {
                         const char *name = ident(t);
                         expect(t, "=");
                         m = find_member(t, sd, name);
@@ -2753,7 +2887,7 @@ static void stmt(struct tr *t, struct sb *o)
                     struct ex e = val(t, parse_assign(t));
                     if (rank_of(e.t.base) >= 0 && m->t.base <= B_FLOAT) e = conv(t, e, m->t.base);
                     sb_printf(o, "%s = %s;\n", out_member_glsl(t, m), e.s);
-                    if (!accept(t, ",")) break;
+                    if (!accept_token(t, ",")) break;
                 }
                 expect(t, "}");
                 expect(t, ";");
@@ -2764,7 +2898,7 @@ static void stmt(struct tr *t, struct sb *o)
             }
             epilogue(t, o);
             sb_puts(o, "return;\n");
-        } else if (accept(t, ";")) sb_puts(o, "return;\n");
+        } else if (accept_token(t, ";")) sb_puts(o, "return;\n");
         else {
             struct ex e = val(t, parse_assign(t));
             expect(t, ";");
@@ -2798,6 +2932,7 @@ static void parse_struct(struct tr *t)
             while (is(t, "[") && strcmp(tk_at(t, 1), "[")) { t->pos++; y.arr = const_int(t); expect(t, "]"); }
             struct attrs at;
             parse_attrs(t, &at);
+            if (at.has_constant && !(constant_bits(t, at.constant) & 255)) continue;   /* the member exists only if the constant is true */
             if (sd->count >= 96) fail(t, "struct too large");
             struct member *m = &sd->m[sd->count++];
             snprintf(m->name, sizeof m->name, "%s", mname);
@@ -2812,14 +2947,28 @@ static void parse_struct(struct tr *t)
             m->offset = offset;
             offset += size;
             if (al > align) align = al;
-        } while (accept(t, ","));
+        } while (accept_token(t, ","));
         expect(t, ";");
     }
     expect(t, "}");
-    accept(t, ";");
+    accept_token(t, ";");
     sd->align = align;
     sd->size = (offset + align - 1) & ~(align - 1);
     t->nstructs++;
+}
+
+/* __attribute__((always_inline)) and the like do not change what a function computes. */
+static void skip_gnu_attributes(struct tr *t)
+{
+    while (is(t, "__attribute__")) {
+        t->pos++;
+        int depth = 0;
+        do {
+            if (is(t, "(")) depth++;
+            else if (is(t, ")")) depth--;
+            t->pos++;
+        } while (depth && t->pos < t->lx.n);
+    }
 }
 
 static void skip_braces(struct tr *t)
@@ -2833,7 +2982,7 @@ static void skip_braces(struct tr *t)
     }
 }
 
-static int is_entry_qualifier(const char *s) { return !strcmp(s, "vertex") || !strcmp(s, "fragment") || !strcmp(s, "kernel"); }
+static int is_entry_qualifier(const char *s) { return luna_streq(s, "vertex") || luna_streq(s, "fragment") || luna_streq(s, "kernel"); }
 
 static void decl_attr_in(struct tr *t, struct sb *g, struct sdef *sd)
 {
@@ -2918,9 +3067,9 @@ static void parse_params(struct tr *t, int entry, struct sb *decl_params)
         struct tqual q = {0};
         struct ty ty;
         if (!parse_type(t, &ty, &q)) fail(t, "parameter type expected");
-        int ref = accept(t, "&"), ptr = accept(t, "*");
+        int ref = accept_token(t, "&"), ptr = accept_token(t, "*");
         const char *name = ident(t);
-        while (is(t, "[") && strcmp(tk_at(t, 1), "[")) { t->pos++; if (!accept(t, "]")) { ty.arr = const_int(t); expect(t, "]"); } }
+        while (is(t, "[") && strcmp(tk_at(t, 1), "[")) { t->pos++; if (!accept_token(t, "]")) { ty.arr = const_int(t); expect(t, "]"); } }
         struct attrs at;
         parse_attrs(t, &at);
         if (entry) {
@@ -2962,7 +3111,7 @@ static void parse_params(struct tr *t, int entry, struct sb *decl_params)
             sb_printf(decl_params, "%s%s%s %s", first ? "" : ", ", ref && !q.constant ? "inout " : "", ty_name(t, ty), s->glsl);
             first = 0;
         }
-        if (!accept(t, ",")) break;
+        if (!accept_token(t, ",")) break;
     }
     expect(t, ")");
 }
@@ -3022,13 +3171,15 @@ void msl_stage_free(struct msl_stage *stage)
     memset(stage, 0, sizeof *stage);
 }
 
-int msl_translate(const char *source, const char *entry, int vertex, struct msl_stage *out, char *error, size_t error_size)
+int msl_translate(const char *source, const char *entry, int vertex, const struct ios_metal_constants *constants,
+                  struct msl_stage *out, char *error, size_t error_size)
 {
     struct tr *t = calloc(1, sizeof *t);
     if (!t) return -1;
     t->err = error;
     t->err_size = error_size;
     t->vertex = vertex;
+    t->constants = constants;
     t->st = out;
     t->out_sidx = -1;
     t->in_sidx = -1;
@@ -3048,6 +3199,8 @@ int msl_translate(const char *source, const char *entry, int vertex, struct msl_
     if (setjmp(t->jb)) goto done;
     t->nsyms = 0;
     while (t->pos < t->lx.n) {
+        skip_gnu_attributes(t);
+        if (accept_token(t, ";")) continue;                       /* the empty declaration after a function body */
         if (is(t, "using")) { while (!is(t, ";")) t->pos++; t->pos++; continue; }
         if (is(t, "struct")) { parse_struct(t); continue; }
         int qualifier = tk_kind(t) == TK_ID && is_entry_qualifier(tk(t));
@@ -3107,4 +3260,621 @@ done:
     free_translator(t);
     free(t);
     return result;
+}
+
+/* Read the AIR module with LLVM's stable C API. Keep this dependency local to
+ * compiled Metal libraries; source libraries still use the MSL compiler. */
+#include <dlfcn.h>
+typedef void *air_ref;
+#define AIR_API(X) \
+ X(air_ref,ContextCreate,(void)) X(void,ContextDispose,(air_ref)) \
+ X(air_ref,CreateMemoryBufferWithMemoryRangeCopy,(const char *,size_t,const char *)) \
+ X(void,DisposeMemoryBuffer,(air_ref)) X(int,ParseBitcodeInContext2,(air_ref,air_ref,air_ref *)) \
+ X(void,DisposeModule,(air_ref)) X(air_ref,GetNamedFunction,(air_ref,const char *)) \
+ X(unsigned,GetNamedMetadataNumOperands,(air_ref,const char *)) X(void,GetNamedMetadataOperands,(air_ref,const char *,air_ref *)) \
+ X(unsigned,GetMDNodeNumOperands,(air_ref)) X(void,GetMDNodeOperands,(air_ref,air_ref *)) X(const char *,GetMDString,(air_ref,unsigned *)) \
+ X(air_ref,IsAInstruction,(air_ref)) X(air_ref,IsAMDString,(air_ref)) X(air_ref,IsAConstantInt,(air_ref)) X(air_ref,IsAConstantFP,(air_ref)) \
+ X(unsigned long long,ConstIntGetZExtValue,(air_ref)) X(double,ConstRealGetDouble,(air_ref,int *)) \
+ X(unsigned,GetIntTypeWidth,(air_ref)) X(air_ref,TypeOf,(air_ref)) X(int,GetTypeKind,(air_ref)) X(unsigned,GetVectorSize,(air_ref)) X(air_ref,GetElementType,(air_ref)) \
+ X(air_ref,GetParam,(air_ref,unsigned)) X(unsigned,CountParams,(air_ref)) X(air_ref,GetFirstBasicBlock,(air_ref)) \
+ X(air_ref,GetNextBasicBlock,(air_ref)) X(air_ref,GetFirstInstruction,(air_ref)) X(air_ref,GetNextInstruction,(air_ref)) X(int,GetInstructionOpcode,(air_ref)) \
+ X(int,GetNumOperands,(air_ref)) X(air_ref,GetOperand,(air_ref,unsigned)) X(air_ref,GetAggregateElement,(air_ref,unsigned)) \
+ X(air_ref,GetFirstUse,(air_ref)) X(air_ref,GetNextUse,(air_ref)) X(air_ref,GetUser,(air_ref)) \
+ X(air_ref,GetSuccessor,(air_ref,unsigned)) X(unsigned,GetNumSuccessors,(air_ref)) X(air_ref,GetCondition,(air_ref)) \
+ X(unsigned,CountIncoming,(air_ref)) X(air_ref,GetIncomingValue,(air_ref,unsigned)) X(air_ref,GetIncomingBlock,(air_ref,unsigned)) \
+ X(int,GetICmpPredicate,(air_ref)) X(int,GetFCmpPredicate,(air_ref)) \
+ X(int,GetMaskValue,(air_ref,unsigned)) X(int,IsUndef,(air_ref)) X(air_ref,GetCalledValue,(air_ref)) \
+ X(const char *,GetValueName2,(air_ref,size_t *)) X(air_ref,GetGEPSourceElementType,(air_ref)) X(air_ref,GetModuleDataLayout,(air_ref)) \
+ X(unsigned long long,OffsetOfElement,(air_ref,air_ref,unsigned)) X(air_ref,StructGetTypeAtIndex,(air_ref,unsigned)) \
+ X(unsigned,CountStructElementTypes,(air_ref)) X(const unsigned *,GetIndices,(air_ref)) X(unsigned,GetNumIndices,(air_ref)) \
+ X(unsigned long long,ABISizeOfType,(air_ref,air_ref))
+#define AIR_DECLARE(ret,name,params) ret (*name) params;
+static struct { AIR_API(AIR_DECLARE) air_ref (*GetSwitchCaseValue)(air_ref,unsigned); } air;
+static int air_init(void)
+{
+    static int loaded;
+    if (loaded) return loaded > 0;
+    void *lib = dlopen("libLLVM.so", RTLD_LAZY | RTLD_LOCAL);
+    for (int v = 22; !lib && v >= 15; --v) {
+        char path[48];
+        snprintf(path, sizeof path, "libLLVM-%d.so", v);
+        lib = dlopen(path, RTLD_LAZY | RTLD_LOCAL);
+    }
+    loaded = -1;
+    if (!lib) return 0;
+#define AIR_LOAD(ret,name,params) if (!(air.name = dlsym(lib, "LLVM" #name))) { dlclose(lib); return 0; }
+    AIR_API(AIR_LOAD)
+#undef AIR_LOAD
+    air.GetSwitchCaseValue=dlsym(lib,"LLVMGetSwitchCaseValue");
+    loaded = 1;
+    return 1;
+}
+
+struct air_value { air_ref value; char text[192]; int binding; unsigned offset; size_t dynamic_word; };
+struct air_shader {
+    struct sb gl, declarations;
+    air_ref first_block;
+    struct air_value *values;
+    size_t count, capacity;
+    struct msl_stage *stage;
+    air_ref layout;
+    char output[16][96];
+    char reason[144];
+    int vertex;
+    unsigned fetch_mask;
+    air_ref blend_sum[4], blend_source[4];
+};
+
+static struct air_value *air_value_add(struct air_shader *s, air_ref v)
+{
+    if (s->count == s->capacity) {
+        size_t cap = s->capacity ? 2*s->capacity : 128;
+        void *p = realloc(s->values, cap*sizeof(*s->values));
+        if (!p) return NULL;
+        s->values = p;
+        s->capacity = cap;
+    }
+    struct air_value *val = &s->values[s->count++];
+    *val = (struct air_value){.value=v,.binding=-1};
+    snprintf(val->text,sizeof val->text,"v%zu",s->count);
+    return val;
+}
+
+static struct air_value *air_find(struct air_shader *s, air_ref v)
+{
+    for (size_t i=s->count; i; i--) if (s->values[i-1].value == v) return &s->values[i-1];
+    return NULL;
+}
+
+static unsigned air_width(air_ref t)
+{
+    return air.GetTypeKind(t)==13 ? air.GetVectorSize(t) : 1;
+}
+
+static const char *air_float_type(unsigned n)
+{
+    static const char *const types[] = {"", "float", "vec2", "vec3", "vec4"};
+    return n <= 4 ? types[n] : "";
+}
+
+static int air_expr(struct air_shader *s, air_ref v, char text[192])
+{
+    struct air_value *a = air_find(s,v);
+    if (a) { snprintf(text,192,"%s",a->text); return 1; }
+    air_ref t=air.TypeOf(v);
+    unsigned n=air_width(t);
+    if (air.IsUndef(v)) { snprintf(text,192,"%s(0.)",air_float_type(n)); return 1; }
+    if (air.IsAConstantFP(v)) {
+        int lossy;
+        snprintf(text,192,"float(%.17g)",air.ConstRealGetDouble(v,&lossy));
+        return 1;
+    }
+    if (air.IsAConstantInt(v)) {
+        unsigned long long bits=air.ConstIntGetZExtValue(v);
+        if (air.GetIntTypeWidth(t)==32) snprintf(text,192,"int(%uu)",(uint32_t)bits);
+        else snprintf(text,192,"%llu",bits);
+        return 1;
+    }
+    if (n<2 || n>4) return 0;
+    size_t len=snprintf(text,192,"%s(",air_float_type(n));
+    for (unsigned i=0;i<n;i++) {
+        air_ref elem=air.GetAggregateElement(v,i);
+        char scalar[192];
+        if (!elem || !air_expr(s,elem,scalar)) return 0;
+        int wrote=snprintf(text+len,192-len,"%s%s",scalar,i+1==n?")":",");
+        if (wrote<0 || (size_t)wrote>=192-len) return 0;
+        len+=(size_t)wrote;
+    }
+    return 1;
+}
+
+static const char *air_mdstr(air_ref v)
+{
+    unsigned n;
+    return v && air.IsAMDString(v) ? air.GetMDString(v,&n) : "";
+}
+
+static int air_fetch_mask(air_ref list, unsigned *mask)
+{
+    air_ref nodes[64], fields[64];
+    unsigned count=air.GetMDNodeNumOperands(list);
+    if (count>64) return 0;
+    air.GetMDNodeOperands(list,nodes);
+    for (unsigned i=0;i<count;i++) {
+        unsigned n=air.GetMDNodeNumOperands(nodes[i]);
+        if (n<3 || n>64) return 0;
+        air.GetMDNodeOperands(nodes[i],fields);
+        if (strcmp(air_mdstr(fields[1]),"air.render_target")) continue;
+        if (!air.IsAConstantInt(fields[2])) return 0;
+        unsigned index=air.ConstIntGetZExtValue(fields[2]);
+        if (index>=8) return 0;
+        *mask |= 1u<<index;
+    }
+    return 1;
+}
+
+static int air_only_user(air_ref value, air_ref user)
+{
+    air_ref use=air.GetFirstUse(value);
+    return use && air.GetUser(use)==user && !air.GetNextUse(use);
+}
+
+/* Fold a componentwise destination + source result into fixed-function blending.
+ * Require a floating attachment of the same precision and a single return. */
+static void air_fold_additive_fetch(struct air_shader *s, air_ref fn, air_ref inputs,
+                                    air_ref outputs, struct ios_metal_pipeline *pipeline)
+{
+    if (!s->fetch_mask || (s->fetch_mask & (s->fetch_mask-1)) ||
+        air.GetMDNodeNumOperands(outputs)!=1) return;
+    unsigned target=0;
+    while (!(s->fetch_mask & (1u<<target))) target++;
+    struct ios_metal_attachment_blend *blend=&pipeline->color[target];
+    unsigned width=blend->format==25 || blend->format==55 ? 1 :
+                   blend->format==65 || blend->format==105 ? 2 :
+                   blend->format==115 || blend->format==125 ? 4 : 0;
+    if (!width || blend->blending) return;
+    air_ref node, fields[64], nodes[64];
+    air.GetMDNodeOperands(outputs,&node);
+    unsigned n=air.GetMDNodeNumOperands(node);
+    if (n<2 || n>64) return;
+    air.GetMDNodeOperands(node,fields);
+    if (strcmp(air_mdstr(fields[0]),"air.render_target") ||
+        !air.IsAConstantInt(fields[1]) || air.ConstIntGetZExtValue(fields[1])!=target) return;
+    air_ref block=air.GetFirstBasicBlock(fn);
+    if (!block || air.GetNextBasicBlock(block)) return;
+    air_ref input=NULL;
+    unsigned count=air.GetMDNodeNumOperands(inputs);
+    air.GetMDNodeOperands(inputs,nodes); /* bounded by air_fetch_mask */
+    for (unsigned i=0;i<count;i++) {
+        air.GetMDNodeOperands(nodes[i],fields);
+        if (!strcmp(air_mdstr(fields[1]),"air.render_target")) {
+            if (input || !air.IsAConstantInt(fields[0])) return;
+            unsigned arg=air.ConstIntGetZExtValue(fields[0]);
+            if (arg>=air.CountParams(fn)) return;
+            input=air.GetParam(fn,arg);
+        }
+    }
+    if (!input || air_width(air.TypeOf(input))!=width) return;
+    air_ref scalar=width==1 ? air.TypeOf(input) : air.GetElementType(air.TypeOf(input));
+    int half=blend->format==25 || blend->format==65 || blend->format==115;
+    if (air.GetTypeKind(scalar)!=(half?1:2)) return;
+    air_ref ret=air.GetFirstInstruction(block);
+    while (ret && air.GetNextInstruction(ret)) ret=air.GetNextInstruction(ret);
+    if (!ret || air.GetInstructionOpcode(ret)!=1 || air.GetNumOperands(ret)!=1) return;
+    air_ref v=air.GetOperand(ret,0), sums[4]={0}, sources[4]={0};
+    if (air.TypeOf(v)!=air.TypeOf(input)) return;
+    air_ref user=ret;
+    for (unsigned j=0;j<width;j++) {
+        unsigned lane=0;
+        air_ref sum=v;
+        if (width>1) {
+            if (!air.IsAInstruction(v) || air.GetInstructionOpcode(v)!=51 || !air_only_user(v,user)) return;
+            user=v;
+            air_ref idx=air.GetOperand(v,2);
+            if (!air.IsAConstantInt(idx) || air.ConstIntGetZExtValue(idx)>=width) return;
+            lane=air.ConstIntGetZExtValue(idx);
+            if (sums[lane]) return;
+            sum=air.GetOperand(v,1);
+            v=air.GetOperand(v,0);
+        }
+        if (!air.IsAInstruction(sum) || air.GetInstructionOpcode(sum)!=9 || !air_only_user(sum,user)) return;
+        for (int k=0;k<2;k++) {
+            air_ref value=air.GetOperand(sum,k);
+            if (width>1) {
+                if (!air.IsAInstruction(value) || air.GetInstructionOpcode(value)!=50 ||
+                    air.GetOperand(value,0)!=input || !air_only_user(value,sum)) continue;
+                air_ref idx=air.GetOperand(value,1);
+                if (!air.IsAConstantInt(idx) || air.ConstIntGetZExtValue(idx)!=lane) continue;
+            } else if (value!=input) continue;
+            sums[lane]=sum;
+            sources[lane]=air.GetOperand(sum,1-k);
+            break;
+        }
+        if (!sums[lane]) return;
+    }
+    /* Each lane accounted for one use. Any additional read needs a real fetch. */
+    count=0;
+    for (air_ref use=air.GetFirstUse(input);use;use=air.GetNextUse(use)) count++;
+    if (count!=width) return;
+    memcpy(s->blend_sum,sums,sizeof sums);
+    memcpy(s->blend_source,sources,sizeof sources);
+    blend->blending=1;
+    blend->rgb_op=blend->alpha_op=0;
+    blend->src_rgb=blend->dst_rgb=blend->src_alpha=blend->dst_alpha=1;
+    s->fetch_mask=0;
+}
+
+static int air_interface(struct air_shader *s, air_ref list, air_ref fn, int input)
+{
+    unsigned count=air.GetMDNodeNumOperands(list);
+    if (count>64) return 0;
+    air_ref nodes[64];
+    air.GetMDNodeOperands(list,nodes);
+    for (unsigned i=0;i<count;i++) {
+        unsigned n=air.GetMDNodeNumOperands(nodes[i]);
+        air_ref fields[64];
+        if (n>64 || n<2) return 0;
+        air.GetMDNodeOperands(nodes[i],fields);
+        unsigned arg=input ? (unsigned)air.ConstIntGetZExtValue(fields[0]) : i;
+        if ((input && arg>=air.CountParams(fn)) || (!input && i>=16)) return 0;
+        const char *kind=air_mdstr(fields[input?1:0]), *type="", *varying="";
+        unsigned index=0, size=0;
+        for (unsigned k=0;k<n;k++) {
+            const char *key=air_mdstr(fields[k]);
+            if (!strncmp(key,"generated(",10)) varying=key;
+            if (k+1==n) continue;
+            if (luna_streq(key, "air.arg_type_name")) type=air_mdstr(fields[k+1]);
+            if (luna_streq(key, "air.location_index") || luna_streq(key, "air.render_target")) index=air.ConstIntGetZExtValue(fields[k+1]);
+            if (luna_streq(key, "air.buffer_size")) size=air.ConstIntGetZExtValue(fields[k+1]);
+        }
+        struct air_value *a=input ? air_value_add(s,air.GetParam(fn,arg)) : NULL;
+        if (input && !a) return 0;
+        char *name=input?a->text:s->output[i];
+        size_t cap=input?sizeof a->text:sizeof s->output[i];
+        unsigned width=1;
+        if (!strncmp(type,"float",5) || !strncmp(type,"half",4)) {
+            char last=type[strlen(type)-1];
+            if (last>='2' && last<='4') width=(unsigned)(last-'0');
+        }
+        if (luna_streq(kind, "air.position")) snprintf(name,cap,"%s",input?"gl_FragCoord":"gl_Position");
+        else if (luna_streq(kind, "air.vertex_input") || luna_streq(kind, "air.render_target")) {
+            snprintf(name,cap,"a%u",index);
+            if (input && !s->vertex && s->blend_sum[0])
+                snprintf(name,cap,"%s(0.)",air_float_type(width));
+            if (index>=32) return 0;
+            if (!(input && !s->vertex)) {
+                const char *storage=input?"in":(s->fetch_mask & (1u<<index))?"inout":"out";
+                sb_printf(&s->gl,"layout(location=%u) %s %s %s;\n",index,storage,air_float_type(width),name);
+            }
+        } else if (luna_streq(kind, "air.vertex_output") || luna_streq(kind, "air.fragment_input")) {
+            if (!*varying || strlen(varying)+2>cap) return 0;
+            name[0]='u';
+            for (size_t j=0;j<=strlen(varying);j++)
+                name[j+1]=!varying[j] ? 0 : isalnum((unsigned char)varying[j]) ? varying[j] : '_';
+            sb_printf(&s->gl,"%s %s %s;\n",input?"in":"out",air_float_type(width),name);
+        } else if (input && luna_streq(kind, "air.buffer") && index<8 && s->stage->nbuf<8) {
+            a->binding=(int)index+(s->vertex?0:8);
+            sb_printf(&s->gl,"layout(std430,binding=%d) readonly buffer B%d { uint w%d[]; };\n",a->binding,a->binding,a->binding);
+            s->stage->buf[s->stage->nbuf++]=(struct msl_buf){(int)index,size};
+        } else if (input && luna_streq(kind, "air.texture") && index<16 && s->stage->ntex<16 && !strncmp(type,"texture2d<",10)) {
+            a->binding=(int)index;
+            snprintf(name,cap,"tex%d_%u",s->vertex,index);
+            sb_printf(&s->gl,"uniform highp sampler2D %s;\n",name);
+            struct msl_tex *t=&s->stage->tex[s->stage->ntex++];
+            snprintf(t->name,sizeof t->name,"tex%d_%u",s->vertex,index);
+            t->index=t->sampler=index; t->target=GL_TEXTURE_2D;
+        } else if (input && luna_streq(kind, "air.sampler") && index<16) a->binding=(int)index;
+        else { snprintf(s->reason,sizeof s->reason,"unsupported AIR interface %.80s",kind); return 0; }
+    }
+    return 1;
+}
+
+/* Values defined in one basic block may be used in a successor. Give them
+ * function scope in multi-block shaders; keep straight-line declarations local. */
+static const char *air_decl(struct air_shader *s, const char *type, const char *name)
+{
+    if (!s->first_block) return type;
+    sb_printf(&s->declarations,"%s %s;\n",type,name);
+    return "";
+}
+
+static int air_block_index(struct air_shader *s, air_ref block)
+{
+    int index=0;
+    for (air_ref b=s->first_block;b;b=air.GetNextBasicBlock(b),index++)
+        if (b==block) return index;
+    return -1;
+}
+
+static int air_instruction(struct air_shader *s, air_ref inst)
+{
+    int op=air.GetInstructionOpcode(inst), argc=air.GetNumOperands(inst);
+    struct air_value *dst=air_value_add(s,inst);
+    if (!dst) return 0;
+    air_ref args[3]={0};
+    char x[3][192]={{0}};
+    for (int i=0;i<argc && i<3;i++) args[i]=air.GetOperand(inst,i);
+    unsigned width=air_width(air.TypeOf(inst));
+    const char *type=air_float_type(width);
+    for (unsigned i=0;i<4;i++)
+        if (s->blend_sum[i]==inst) return air_expr(s,s->blend_source[i],dst->text);
+    if (op==1) { /* ret */
+        if (air.GetTypeKind(air.TypeOf(args[0]))==10) {
+            unsigned written=0;
+            air_ref v=args[0];
+            while (!air.IsUndef(v)) {
+                if (!air_find(s,v) || air.GetInstructionOpcode(v)!=54 || air.GetNumIndices(v)!=1) return 0;
+                unsigned i=air.GetIndices(v)[0];
+                if (i>=16 || !*s->output[i]) return 0;
+                if (!(written & (1u<<i))) {
+                    if (!air_expr(s,air.GetOperand(v,1),x[0])) return 0;
+                    sb_printf(&s->gl,"%s=%s;\n",s->output[i],x[0]);
+                    written |= 1u<<i;
+                }
+                v=air.GetOperand(v,0);
+            }
+        } else if (!s->vertex && *s->output[0]) {
+            if (!air_expr(s,args[0],x[0])) return 0;
+            sb_printf(&s->gl,"%s=%s;\n",s->output[0],x[0]);
+        }
+        if (s->vertex) sb_puts(&s->gl,"gl_Position.z=2.*gl_Position.z-gl_Position.w; gl_Position.y=-gl_Position.y;\n");
+        if (s->first_block) sb_puts(&s->gl,"return;\n");
+        return 1;
+    }
+    if (op==29 || op==41) { /* typed GEP or bitcast of a resource */
+        struct air_value *src=air_find(s,args[0]);
+        if (!src || src->binding<0) return 0;
+        dst->binding=src->binding; dst->offset=src->offset;
+        dst->dynamic_word=src->dynamic_word;
+        if (op==41) { memcpy(dst->text,src->text,sizeof dst->text); return 1; }
+        air_ref t=air.GetGEPSourceElementType(inst);
+        for (int i=1;i<argc;i++) {
+            air_ref idx=air.GetOperand(inst,i);
+            unsigned long long add;
+            if (i>1 && air.GetTypeKind(t)==10) {
+                if (!air.IsAConstantInt(idx)) return 0;
+                unsigned long long k=air.ConstIntGetZExtValue(idx);
+                if (k>=air.CountStructElementTypes(t)) return 0;
+                add=air.OffsetOfElement(s->layout,t,k); t=air.StructGetTypeAtIndex(t,k);
+            } else {
+                if (i>1) {
+                    if (air.GetTypeKind(t)!=11 && air.GetTypeKind(t)!=13) return 0;
+                    t=air.GetElementType(t);
+                }
+                unsigned long long stride=air.ABISizeOfType(s->layout,t);
+                if (!air.IsAConstantInt(idx)) {
+                    /* GLSL SSBO indices address words; keep the constant byte offset folded. */
+                    if (stride%4 || stride/4>INT32_MAX || !air_expr(s,idx,x[0])) return 0;
+                    if (dst->dynamic_word!=s->count) {
+                        char word[48];
+                        snprintf(word,sizeof word,"word%zu",s->count);
+                        sb_printf(&s->gl,"%s %s=",air_decl(s,"int",word),word);
+                        if (dst->dynamic_word) sb_printf(&s->gl,"word%zu+",dst->dynamic_word);
+                        dst->dynamic_word=s->count;
+                    } else sb_printf(&s->gl,"word%zu+=",s->count);
+                    sb_printf(&s->gl,"int(%s)*%llu;\n",x[0],stride/4);
+                    continue;
+                }
+                add=air.ConstIntGetZExtValue(idx)*stride;
+            }
+            if (add>UINT32_MAX-dst->offset) return 0;
+            dst->offset+=(unsigned)add;
+        }
+        return 1;
+    }
+    if (op==27) { /* load a float scalar or vector */
+        struct air_value *src=air_find(s,args[0]);
+        air_ref t=air.TypeOf(inst);
+        if (width>1) t=air.GetElementType(t);
+        if (!src || src->binding<0 || src->offset%4 || air.GetTypeKind(t)!=2 || !*type) return 0;
+        sb_printf(&s->gl,"%s %s=%s(",air_decl(s,type,dst->text),dst->text,type);
+        for (unsigned i=0;i<width;i++) {
+            sb_printf(&s->gl,"%suintBitsToFloat(w%d[",i?",":"",src->binding);
+            if (src->dynamic_word) sb_printf(&s->gl,"word%zu+",src->dynamic_word);
+            sb_printf(&s->gl,"%u])",src->offset/4+i);
+        }
+        sb_puts(&s->gl,");\n"); return 1;
+    }
+    if (op==44) { /* phi: only the value from the incoming edge is live */
+        unsigned count=air.CountIncoming(inst);
+        if (!count || !*type) return 0;
+        air_ref scalar=air.TypeOf(inst);
+        if (width>1) scalar=air.GetElementType(scalar);
+        if (air.GetTypeKind(scalar)!=1 && air.GetTypeKind(scalar)!=2) return 0;
+        sb_printf(&s->gl,"%s %s=",air_decl(s,type,dst->text),dst->text);
+        for (unsigned j=0;j<count;j++) {
+            if (!air_expr(s,air.GetIncomingValue(inst,j),x[0])) return 0;
+            if (j+1<count) sb_printf(&s->gl,"pred==%d?%s:",air_block_index(s,air.GetIncomingBlock(inst,j)),x[0]);
+            else sb_printf(&s->gl,"%s;\n",x[0]);
+        }
+        return 1;
+    }
+    if (op==54) return 1; /* Assemble the returned aggregate at ret. */
+    if (!*type || !argc || !air_expr(s,args[0],x[0])) return 0;
+    if (op==32 && air.GetIntTypeWidth(air.TypeOf(args[0]))==32 && air.GetIntTypeWidth(air.TypeOf(inst))==64) {
+        /* Keep the signed 32-bit index for SSBO addressing. Other i64 uses
+         * would require an actual 64-bit arithmetic representation. */
+        for (air_ref use=air.GetFirstUse(inst);use;use=air.GetNextUse(use))
+            if (air.GetInstructionOpcode(air.GetUser(use))!=29) return 0;
+        snprintf(dst->text,sizeof dst->text,"%s",x[0]);
+    } else if ((op==8 || op==15) && air.GetTypeKind(air.TypeOf(inst))==8 && air.GetIntTypeWidth(air.TypeOf(inst))==32) {
+        if (!air_expr(s,args[1],x[1])) return 0;
+        sb_printf(&s->gl,"%s %s=int(%s)%cint(%s);\n",air_decl(s,"int",dst->text),dst->text,x[0],op==8?'+':'/',x[1]);
+    } else if (op==42 || op==43 || op==23) { /* scalar comparisons and boolean and */
+        if (width!=1 || !air_expr(s,args[1],x[1])) return 0;
+        const char *cmp=NULL;
+        if (op==42 && air.GetTypeKind(air.TypeOf(args[0]))==8 && air.GetIntTypeWidth(air.TypeOf(args[0]))==32) {
+            int pred=air.GetICmpPredicate(inst);
+            cmp=pred==32?"==":pred==33?"!=":pred==38?">":pred==39?">=":pred==40?"<":pred==41?"<=":NULL;
+        } else if (op==43) {
+            int pred=air.GetFCmpPredicate(inst);
+            /* Predicates 8..15 are the negations of 7..0, including
+             * unordered operands. GLSL relational operators are ordered. */
+            if ((unsigned)pred > 15) return 0;
+            int ordered = pred < 8 ? pred : 15-pred;
+            static const char *const rel[] = {NULL,"==",">",">=","<","<=","!="};
+            sb_printf(&s->gl,"%s %s=%s(",air_decl(s,"bool",dst->text),dst->text,pred >= 8 ? "!" : "");
+            if (ordered == 0) sb_puts(&s->gl,"false");
+            else {
+                if (ordered >= 6) sb_printf(&s->gl,"!isnan(%s)&&!isnan(%s)",x[0],x[1]);
+                if (ordered == 6) sb_puts(&s->gl,"&&");
+                if (ordered < 7) sb_printf(&s->gl,"%s%s%s",x[0],rel[ordered],x[1]);
+            }
+            sb_puts(&s->gl,");\n");
+            return 1;
+        } else if (op==23 && air.GetIntTypeWidth(air.TypeOf(inst))==1) cmp="&&";
+        if (!cmp) return 0;
+        sb_printf(&s->gl,"%s %s=%s%s%s;\n",air_decl(s,"bool",dst->text),dst->text,x[0],cmp,x[1]);
+    } else if (op==9 || op==11 || op==13 || op==16) {
+        if (!air_expr(s,args[1],x[1])) return 0;
+        sb_printf(&s->gl,"%s %s=%s%c%s;\n",air_decl(s,type,dst->text),dst->text,x[0],op==9?'+':op==11?'-':op==13?'*':'/',x[1]);
+    } else if (op==37 || op==38) { /* fptrunc / fpext between float and half */
+        sb_printf(&s->gl,"%s %s=%s(%s);\n",air_decl(s,type,dst->text),dst->text,type,x[0]);
+    } else if (op==50 || op==51) {
+        if (!air_expr(s,args[1],x[1])) return 0;
+        if (op==50) sb_printf(&s->gl,"%s %s=%s[%s];\n",air_decl(s,type,dst->text),dst->text,x[0],x[1]);
+        else {
+            if (!air_expr(s,args[2],x[2])) return 0;
+            sb_printf(&s->gl,"%s %s=%s; %s[%s]=%s;\n",air_decl(s,type,dst->text),dst->text,x[0],dst->text,x[2],x[1]);
+        }
+    } else if (op==52) {
+        if (!air_expr(s,args[1],x[1])) return 0;
+        unsigned in=air_width(air.TypeOf(args[0]));
+        sb_printf(&s->gl,"%s %s=%s(",air_decl(s,type,dst->text),dst->text,type);
+        for (unsigned i=0;i<width;i++) {
+            int k=air.GetMaskValue(inst,i);
+            if (i) sb_puts(&s->gl,",");
+            if (k<0) sb_puts(&s->gl,"0.");
+            else sb_printf(&s->gl,"%s[%u]",x[(unsigned)k>=in],(unsigned)k%in);
+        }
+        sb_puts(&s->gl,");\n");
+    } else if (op==45) {
+        size_t len;
+        const char *fn=air.GetValueName2(air.GetCalledValue(inst),&len);
+        if (!strncmp(fn,"air.convert.f.",14)) sb_printf(&s->gl,"%s %s=%s(%s);\n",air_decl(s,type,dst->text),dst->text,type,x[0]);
+        else if (luna_streq(fn, "air.convert.s.i32.f.f32")) sb_printf(&s->gl,"%s %s=int(%s);\n",air_decl(s,"int",dst->text),dst->text,x[0]);
+        else if (luna_streq(fn, "air.fast_sqrt.f32") || luna_streq(fn, "air.fast_cos.f32") ||
+                 luna_streq(fn, "air.fast_sin.f32")) {
+            const char *func = luna_streq(fn, "air.fast_sqrt.f32") ? "sqrt" :
+                               luna_streq(fn, "air.fast_cos.f32") ? "cos" : "sin";
+            sb_printf(&s->gl,"%s %s=%s(%s);\n",air_decl(s,type,dst->text),dst->text,func,x[0]);
+        } else if ((luna_streq(fn, "air.fmax.f16") || luna_streq(fn, "air.fmin.f16")) && air_expr(s,args[1],x[1])) {
+            sb_printf(&s->gl,"%s %s=isnan(%s)?%s:isnan(%s)?%s:%s(%s,%s);\n",
+                      air_decl(s,type,dst->text),dst->text,x[0],x[1],x[1],x[0],
+                      luna_streq(fn, "air.fmax.f16")?"max":"min",x[0],x[1]);
+        }
+        else if (luna_streq(fn, "air.fast_fmod.f32") && air_expr(s,args[1],x[1]))
+            sb_printf(&s->gl,"%s %s=%s-trunc(%s/%s)*%s;\n",air_decl(s,type,dst->text),dst->text,x[0],x[0],x[1],x[1]);
+        else if (luna_streq(fn, "air.fast_clamp.f32") && air_expr(s,args[1],x[1]) && air_expr(s,args[2],x[2]))
+            sb_printf(&s->gl,"%s %s=clamp(%s,%s,%s);\n",air_decl(s,type,dst->text),dst->text,x[0],x[1],x[2]);
+        else if (!strncmp(fn,"air.dot.",8) && air_expr(s,args[1],x[1])) sb_printf(&s->gl,"%s %s=dot(%s,%s);\n",air_decl(s,"float",dst->text),dst->text,x[0],x[1]);
+        else if (!strncmp(fn,"air.sample_texture_2d.",22) && argc==8 && air_expr(s,args[2],x[2])) {
+            struct air_value *texture=air_find(s,args[0]), *sampler=air_find(s,args[1]);
+            if (!texture || !sampler || !air.IsAConstantInt(air.GetOperand(inst,3)) ||
+                !air.ConstIntGetZExtValue(air.GetOperand(inst,3)) || !air.IsAConstantInt(air.GetOperand(inst,5)) ||
+                air.ConstIntGetZExtValue(air.GetOperand(inst,5))) return 0;
+            air_ref off=air.GetOperand(inst,4);
+            for (unsigned i=0;i<2;i++) {
+                air_ref elem=air.GetAggregateElement(off,i);
+                if (!elem || !air.IsAConstantInt(elem) || air.ConstIntGetZExtValue(elem)) return 0;
+            }
+            for (int i=0;i<s->stage->ntex;i++) if (s->stage->tex[i].index==texture->binding) s->stage->tex[i].sampler=sampler->binding;
+            sb_printf(&s->gl,"%s %s=texture(%s,%s);\n",air_decl(s,type,dst->text),dst->text,x[0],x[2]);
+        } else { snprintf(s->reason,sizeof s->reason,"unsupported AIR intrinsic %.96s",fn); return 0; }
+    } else return 0;
+    return 1;
+}
+
+/* Emit forward edges in layout order. Each block executes at most once and
+ * pred selects PHI inputs. Back edges need a loop and are rejected here. */
+static int air_body(struct air_shader *s, air_ref fn)
+{
+    air_ref first=air.GetFirstBasicBlock(fn);
+    if (!first) return 0;
+    if (air.GetNextBasicBlock(first)) s->first_block=first;
+    struct sb prefix={0};
+    if (s->first_block) { prefix=s->gl; s->gl=(struct sb){0}; }
+    int index=0, ok=1;
+    if (s->first_block) sb_puts(&s->gl,"int block=0,pred=-1;\n");
+    for (air_ref b=first;b && ok;b=air.GetNextBasicBlock(b),index++) {
+        if (s->first_block) sb_printf(&s->gl,"if(block==%d){\n",index);
+        for (air_ref i=air.GetFirstInstruction(b);i && ok;i=air.GetNextInstruction(i)) {
+            int op=air.GetInstructionOpcode(i);
+            if (op!=2 && op!=3) {
+                ok=air_instruction(s,i);
+                if (!ok && !*s->reason) snprintf(s->reason,sizeof s->reason,"unsupported AIR opcode %d",op);
+                continue;
+            }
+            unsigned count=air.GetNumSuccessors(i);
+            for (unsigned j=0;j<count;j++) {
+                if (air_block_index(s,air.GetSuccessor(i,j))<=index) {
+                    snprintf(s->reason,sizeof s->reason,"AIR branch requires non-forward control flow");
+                    ok=0; break;
+                }
+            }
+            if (!ok || !count) { ok=0;break; }
+            int target=air_block_index(s,air.GetSuccessor(i,0));
+            char expr[192];
+            sb_printf(&s->gl,"pred=%d;\n",index);
+            if (op==2 && count==1) sb_printf(&s->gl,"block=%d;\n",target);
+            else if (op==2 && count==2 && air_expr(s,air.GetCondition(i),expr))
+                sb_printf(&s->gl,"block=%s?%d:%d;\n",expr,target,air_block_index(s,air.GetSuccessor(i,1)));
+            else if (op==3 && air_expr(s,air.GetOperand(i,0),expr)) {
+                sb_printf(&s->gl,"switch(%s){\n",expr);
+                for (unsigned j=1;j<count;j++) {
+                    air_ref value=air.GetSwitchCaseValue ? air.GetSwitchCaseValue(i,j) : air.GetOperand(i,2*j);
+                    if (!air_expr(s,value,expr)) { ok=0;break; }
+                    sb_printf(&s->gl,"case %s:block=%d;break;\n",expr,air_block_index(s,air.GetSuccessor(i,j)));
+                }
+                sb_printf(&s->gl,"default:block=%d;break;}\n",target);
+            } else ok=0;
+        }
+        if (s->first_block) sb_puts(&s->gl,"}\n");
+    }
+    if (!s->first_block) return ok;
+    if (s->declarations.n) sb_add(&prefix,s->declarations.p,s->declarations.n);
+    if (s->gl.n) sb_add(&prefix,s->gl.p,s->gl.n);
+    free(s->declarations.p);free(s->gl.p);s->gl=prefix;
+    return ok;
+}
+
+static int translate_library(struct library *l, struct ios_metal_air slice, const char *entry, int vertex,
+                             struct msl_stage *out, char *error, size_t cap, struct ios_metal_pipeline *pipeline)
+{
+    if (!slice.size) return msl_translate(l->source,entry,vertex,vertex ? &pipeline->vertex_constants : &pipeline->fragment_constants,out,error,cap);
+    if (slice.offset>l->length || slice.size>l->length-slice.offset || !air_init()) {
+        snprintf(error,cap,"invalid AIR slice or LLVM bitcode reader unavailable"); return -1;
+    }
+    air_ref ctx=air.ContextCreate(), mod=NULL;
+    air_ref buf=air.CreateMemoryBufferWithMemoryRangeCopy(l->source+slice.offset,slice.size,entry);
+    struct air_shader s={.stage=out,.vertex=vertex};
+    int ok=0;
+    if (!air.ParseBitcodeInContext2(ctx,buf,&mod)) {
+        const char *stage=vertex?"air.vertex":"air.fragment";
+        air_ref fn=air.GetNamedFunction(mod,entry), node, fields[3];
+        if (fn && air.GetNamedMetadataNumOperands(mod,stage)==1) {
+            air.GetNamedMetadataOperands(mod,stage,&node);
+            if (air.GetMDNodeNumOperands(node)==3) {
+                air.GetMDNodeOperands(node,fields);
+                s.layout=air.GetModuleDataLayout(mod);
+                ok=vertex || air_fetch_mask(fields[2],&s.fetch_mask);
+                if (ok && s.fetch_mask) air_fold_additive_fetch(&s,fn,fields[2],fields[1],pipeline);
+                sb_puts(&s.gl,"#version 320 es\n");
+                if (s.fetch_mask) sb_puts(&s.gl,"#extension GL_EXT_shader_framebuffer_fetch : require\n");
+                sb_puts(&s.gl,"precision highp float; precision highp int;\n");
+                ok=ok && air_interface(&s,fields[1],fn,0) && air_interface(&s,fields[2],fn,1);
+                sb_puts(&s.gl,"void main(){\n");
+                ok=ok && air_body(&s,fn);
+                sb_puts(&s.gl,"}\n");
+            }
+        }
+        air.DisposeModule(mod);
+    }
+    air.DisposeMemoryBuffer(buf);
+    air.ContextDispose(ctx);
+    free(s.values);
+    if (ok) { out->glsl=s.gl.p; return 0; }
+    free(s.gl.p);
+    snprintf(error,cap,"%s: %s",entry,*s.reason?s.reason:"invalid AIR module or stage metadata");
+    return -1;
 }

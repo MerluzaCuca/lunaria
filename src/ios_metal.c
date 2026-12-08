@@ -1,4 +1,12 @@
 /*
+ * Copyright © 2026 Yuichiro Nakada / Project Lunaria
+ *
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+/*
  * Host Metal for the ARM64 iOS guest.
  *
  * This file is built for the guest (arm64-apple-ios, see the Makefile) and inserted by dyld through
@@ -323,6 +331,9 @@ static Class texture_class_define(void)
         METHOD(texture_class, "arrayLength", texture_array, "Q16@0:8");
         METHOD(texture_class, "usage", texture_usage, "Q16@0:8");
         METHOD(texture_class, "heap", answer_zero, "@16@0:8"); /* Device-allocated resource. */
+        METHOD(texture_class, "iosurface", answer_zero, "^v16@0:8");
+        METHOD(texture_class, "parentTexture", answer_zero, "@16@0:8");
+        METHOD(texture_class, "buffer", answer_zero, "@16@0:8");
         METHOD(texture_class, "storageMode", texture_storage, "Q16@0:8");
         METHOD(texture_class, "setLabel:", answer_void, "v24@0:8@16");
         METHOD(texture_class, "setPurgeableState:", answer_one, "Q24@0:8Q16");
@@ -405,10 +416,29 @@ static id device_new_sampler(id self, SEL cmd, id descriptor)
 }
 
 /* MTLLibrary and MTLFunction: the host keeps the MSL source; pipelines compile it. */
-struct library { unsigned long id; };
-struct function { unsigned long library; id library_object; id name; };
+struct library { unsigned long id; id entries; };
+struct function { unsigned long library; id library_object; id name; unsigned long type; struct ios_metal_air air; struct ios_metal_constants constants; };
 static Class library_class, function_class;
-DEFINE_RELEASE(library, MTL_KIND_LIBRARY)
+static void library_dealloc(id self, SEL cmd)
+{
+    (void)cmd;
+    ask_id(((struct library *)state(self))->entries, "release");
+    release_resource(MTL_KIND_LIBRARY, resource_id(self));
+    struct objc_super sup = {self, class_getSuperclass(object_getClass(self))};
+    objc_msgSendSuper(&sup, sel_registerName("dealloc"));
+}
+
+static id library_names(id self, SEL cmd)
+{
+    (void)cmd;
+    return ask_id(((struct library *)state(self))->entries, "allKeys");
+}
+
+static unsigned long function_type(id self, SEL cmd)
+{
+    (void)cmd;
+    return ((struct function *)state(self))->type;
+}
 
 static id function_name(id self, SEL cmd) { (void)cmd; return ((struct function *)state(self))->name; }
 
@@ -423,11 +453,23 @@ static void function_dealloc(id self, SEL cmd)
     objc_msgSendSuper(&sup, sel_registerName("dealloc"));
 }
 
+/* Darwin ARM64 passes variadic arguments on the stack. Message sends must use
+ * the method's fixed signature so its arguments occupy the expected registers. */
+typedef id (*metal_object_arg)(id, SEL, id);
+typedef id (*metal_object_pair)(id, SEL, id, id);
+typedef id (*metal_data_arg)(id, SEL, const void *, unsigned long);
+struct metal_function_info { struct ios_metal_air air; unsigned long type; };
+typedef void (*metal_set_pair)(id, SEL, id, id);
+
 static id library_new_function(id self, SEL cmd, id name)
 {
     (void)cmd;
+    id entries = ((struct library *)state(self))->entries;
+    id stage = entries ? ((metal_object_arg)objc_msgSend)(entries, SEL_("objectForKey:"), name) : 0;
+    if (entries && !stage) return 0;
     if (!function_class) {
         function_class = define_class("LunaMTLFunction", "MTLFunction");
+        METHOD(function_class, "functionType", function_type, "Q16@0:8");
         METHOD(function_class, "name", function_name, "@16@0:8");
         METHOD(function_class, "setLabel:", answer_void, "v24@0:8@16");
         METHOD(function_class, "dealloc", function_dealloc, "v16@0:8");
@@ -435,9 +477,48 @@ static id library_new_function(id self, SEL cmd, id name)
     }
     id object = make_object(function_class, sizeof(struct function));
     struct function *f = state(object);
+    if (stage) {
+        struct metal_function_info info;
+        memcpy(&info, ask_id(stage, "bytes"), sizeof info);
+        f->type = info.type;
+        f->air = info.air;
+    }
     f->library = resource_id(self);
     f->library_object = retain(self);
     f->name = retain_name(name);
+    return object;
+}
+
+/* The function constants arrive in an MTLFunctionConstantValues, which keeps them for lunaConstants. */
+static id library_new_function_constants(id self, SEL cmd, id name, id values, id *error)
+{
+    id object = library_new_function(self, cmd, name);
+    if (error) *error = 0;
+    if (object && values) ((struct function *)state(object))->constants = *(const struct ios_metal_constants *)ask_id(values, "lunaConstants");
+    return object;
+}
+
+static id make_library(const void *bytes, size_t size, id entries)
+{
+    if (!bytes || !size) return 0;
+    if (!library_class) {
+        library_class = define_class("LunaMTLLibrary", "MTLLibrary");
+        METHOD(library_class, "functionNames", library_names, "@16@0:8");
+        METHOD(library_class, "newFunctionWithName:", library_new_function, "@24@0:8@16");
+        METHOD(library_class, "newFunctionWithName:constantValues:error:", library_new_function_constants, "@40@0:8@16@24^@32");
+        METHOD(library_class, "setLabel:", answer_void, "v24@0:8@16");
+        METHOD(library_class, "dealloc", library_dealloc, "v16@0:8");
+        objc_registerClassPair(library_class);
+    }
+    id object = make_object(library_class, sizeof(struct library));
+    struct library *l = state(object);
+    l->id = new_id();
+    l->entries = retain(entries);
+    unsigned long args[3] = {l->id, (unsigned long)bytes, size};
+    if (host(MTL_LIBRARY_CREATE, args)) {
+        ask_id(object, "release");
+        return 0;
+    }
     return object;
 }
 
@@ -445,21 +526,104 @@ static id device_new_library_with_source(id self, SEL cmd, id source, id options
 {
     (void)self; (void)cmd; (void)options;
     if (error) *error = 0;
-    if (!library_class) {
-        library_class = define_class("LunaMTLLibrary", "MTLLibrary");
-        METHOD(library_class, "newFunctionWithName:", library_new_function, "@24@0:8@16");
-        METHOD(library_class, "setLabel:", answer_void, "v24@0:8@16");
-        METHOD(library_class, "dealloc", library_dealloc, "v16@0:8");
-        objc_registerClassPair(library_class);
+    const char *text = ask_id(source, "UTF8String");
+    return make_library(text, text ? strlen(text) : 0, 0);
+}
+
+extern int memcmp(const void *, const void *, size_t);
+
+struct ios_metal_entry { const char *name; unsigned type; struct ios_metal_air air; };
+
+static uint64_t ios_metal_le(const uint8_t *p, unsigned n)
+{
+    uint64_t v = 0;
+    for (unsigned i = 0; i < n; i++) v |= (uint64_t)p[i] << (i * 8);
+    return v;
+}
+
+static int ios_metal_entry_read(const uint8_t **cursor, const uint8_t *end,
+                                       const uint8_t *bytes, size_t size, struct ios_metal_entry *out)
+{
+    const uint8_t *p = *cursor;
+    if (size < 88 || end - p < 8) return -1;
+    uint64_t base = ios_metal_le(bytes + 72, 8), section_size = ios_metal_le(bytes + 80, 8);
+    if (base > size || section_size > size - base) return -1;
+    uint32_t span = (uint32_t)ios_metal_le(p, 4);
+    if (span < 8 || span > (size_t)(end - p)) return -1;
+    const uint8_t *last = p + span - 4;
+    if (memcmp(last, "ENDT", 4)) return -1;
+    uint64_t offset = UINT64_MAX, module_size = 0;
+    out->name = NULL;
+    out->type = 0;
+    for (p += 4; p < last;) {
+        if (last - p < 6) return -1;
+        size_t n = ios_metal_le(p + 4, 2);
+        const uint8_t *value = p + 6;
+        if (n > (size_t)(last - value)) return -1;
+        if (!memcmp(p, "NAME", 4) && n && !value[n-1]) out->name = (const char *)value;
+        if (!memcmp(p, "TYPE", 4) && n == 1) out->type = value[0] + 1u;
+        if (!memcmp(p, "OFFT", 4) && n == 24) offset = ios_metal_le(value + 16, 8);
+        if (!memcmp(p, "MDSZ", 4) && n == 8) module_size = ios_metal_le(value, 8);
+        p = value + n;
     }
-    typedef const char *(*utf8_fn)(id, SEL);
-    id object = make_object(library_class, sizeof(struct library));
-    struct library *l = state(object);
-    l->id = new_id();
-    const char *text = ((utf8_fn)objc_msgSend)(source, sel_registerName("UTF8String"));
-    unsigned long args[3] = {l->id, (unsigned long)text, text ? strlen(text) : 0};
-    host(MTL_LIBRARY_CREATE, args);
-    return object;
+    if (!out->name || !out->type || offset > section_size || module_size < 20 ||
+        module_size > section_size - offset) return -1;
+    const uint8_t *wrapper = bytes + base + offset;
+    if (ios_metal_le(wrapper, 4) != 0x0b17c0de) return -1;
+    uint32_t start = (uint32_t)ios_metal_le(wrapper + 8, 4), length = (uint32_t)ios_metal_le(wrapper + 12, 4);
+    if (start < 20 || start > module_size || length < 4 || length > module_size - start ||
+        ios_metal_le(wrapper + start, 4) != 0xdec04342) return -1;
+    out->air.offset = base + offset + start;
+    out->air.size = length;
+    *cursor = last + 4;
+    return 0;
+}
+
+/* A metallib: a header, then the function list; every function carries its AIR module. */
+static id library_from_bytes(const uint8_t *bytes, size_t size)
+{
+    if (size < 88 || memcmp(bytes, "MTLB", 4)) return 0;
+    uint64_t offset, length;
+    memcpy(&offset, bytes + 24, 8);
+    memcpy(&length, bytes + 32, 8);
+    if (offset > size - 4 || length > size - offset - 4) return 0;
+    const uint8_t *p = bytes + offset;
+    uint32_t count;
+    memcpy(&count, p, 4);
+    p += 4;
+    const uint8_t *end = p + length;
+    id entries = ask_id(objc_getClass("NSMutableDictionary"), "dictionary");
+    for (uint32_t i = 0; i < count; i++) {
+        struct ios_metal_entry entry;
+        if (ios_metal_entry_read(&p, end, bytes, size, &entry)) return 0;
+        struct metal_function_info info = {entry.air, entry.type};
+        id record = ((metal_data_arg)objc_msgSend)(objc_getClass("NSData"), SEL_("dataWithBytes:length:"), &info, sizeof info);
+        id name = make_string(entry.name);
+        if (!name || !record) return 0;
+        ((metal_set_pair)objc_msgSend)(entries, SEL_("setObject:forKey:"), record, name);
+    }
+    return make_library(bytes, size, entries);
+}
+
+static id device_new_default_library(id self, SEL cmd)
+{
+    (void)self; (void)cmd;
+    id bundle = ask_id(objc_getClass("NSBundle"), "mainBundle");
+    id path = ((metal_object_pair)objc_msgSend)(bundle, SEL_("pathForResource:ofType:"), make_string("default"), make_string("metallib"));
+    if (!path) return 0;
+    id data = ((metal_object_arg)objc_msgSend)(objc_getClass("NSData"), SEL_("dataWithContentsOfFile:"), path);
+    return library_from_bytes(ask_id(data, "bytes"), ask_ulong(data, "length"));
+}
+
+extern id dispatch_data_create_map(id data, const void **buffer, size_t *size);
+static id device_new_library_with_data(id self, SEL cmd, id data, id *error)
+{
+    (void)self; (void)cmd;
+    const void *bytes = 0;
+    size_t size = 0;
+    if (error) *error = 0;
+    if (!data || !dispatch_data_create_map(data, &bytes, &size)) return 0;
+    return library_from_bytes(bytes, size);
 }
 
 /* MTLRenderPipelineState and MTLDepthStencilState. */
@@ -468,15 +632,18 @@ static Class pipeline_class, depthstencil_class;
 DEFINE_RELEASE(pipeline, MTL_KIND_PIPELINE)
 DEFINE_RELEASE(depthstencil, MTL_KIND_DEPTHSTENCIL)
 
-static void copy_function(id function, unsigned long *library, char *name)
+static void copy_function(id function, unsigned long *library, char *name, struct ios_metal_air *air,
+                          struct ios_metal_constants *constants)
 {
     if (!function) { *library = 0; name[0] = 0; return; }
     struct function *f = state(function);
+    *constants = f->constants;
     typedef const char *(*utf8_fn)(id, SEL);
     const char *text = ((utf8_fn)objc_msgSend)(f->name, sel_registerName("UTF8String"));
     unsigned long n = text ? strlen(text) : 0;
     if (n > 63) n = 63;
     *library = f->library;
+    *air = f->air;
     memcpy(name, text, n);
     name[n] = 0;
 }
@@ -493,8 +660,8 @@ static id device_new_pipeline(id self, SEL cmd, id descriptor, ...)
     struct ios_metal_pipeline *p = calloc(1, sizeof *p);
     if (!p) return 0;
     unsigned long vertex_library, fragment_library;
-    copy_function(ask_id(descriptor, "vertexFunction"), &vertex_library, p->vertex_name);
-    copy_function(ask_id(descriptor, "fragmentFunction"), &fragment_library, p->fragment_name);
+    copy_function(ask_id(descriptor, "vertexFunction"), &vertex_library, p->vertex_name, &p->vertex_air, &p->vertex_constants);
+    copy_function(ask_id(descriptor, "fragmentFunction"), &fragment_library, p->fragment_name, &p->fragment_air, &p->fragment_constants);
     p->vertex_library = vertex_library;
     p->fragment_library = fragment_library;
     id colors = ask_id(descriptor, "colorAttachments");
@@ -1086,186 +1253,23 @@ static id device_name(id self, SEL cmd)
 static BOOL device_supports_feature_set(id self, SEL cmd, long set)
 {
     (void)self; (void)cmd;
-    return set == 0 || set == 1; /* MTLFeatureSet_iOS_GPUFamily1_v1 and _v2 */
+    return set >= 0 && set <= 16;                      /* every iOS feature set up to GPUFamily5; the macOS sets are not */
 }
+
+static BOOL device_supports_family(id self, SEL cmd, long family)
+{
+    (void)self; (void)cmd;
+    return (family >= 1001 && family <= 1007) || (family >= 3001 && family <= 3003); /* Apple1-7, Common1-3 */
+}
+
+static unsigned long device_max_buffer_length(id self, SEL cmd) { (void)self; (void)cmd; return 256ul << 20; }
+static BOOL device_yes(id self, SEL cmd) { (void)self; (void)cmd; return 1; }
+static BOOL device_no(id self, SEL cmd) { (void)self; (void)cmd; return 0; }
 
 static BOOL device_supports_sample_count(id self, SEL cmd, unsigned long count)
 {
     (void)self; (void)cmd;
     return count == 1 || count == 2 || count == 4; /* A7 resolves up to four samples */
-}
-
-/*
- * CADisplayLink. The system's link is driven by vertical-blank messages from the render server;
- * there is no display behind this process, so the link is a 60 Hz timer on the run loop it was added to.
- */
-struct display_link { id target; SEL selector; id timer; id run_loop; long interval; long preferred; unsigned char paused; double timestamp, duration; };
-static Class link_class;
-extern double CACurrentMediaTime(void);
-
-/*
- * Pointer input. The host window's pointer events are turned into the digitizer event backboardd would
- * deliver, and handed to UIKit the way an HID event arrives: a hand event with one finger child.
- */
-typedef void *IOHIDEventRef;
-extern IOHIDEventRef IOHIDEventCreateDigitizerEvent(void *allocator, unsigned long timestamp, unsigned type, unsigned index,
-    unsigned identity, unsigned mask, unsigned buttons, double x, double y, double z, double pressure,
-    double barrel, BOOL range, BOOL touch, unsigned options);
-extern IOHIDEventRef IOHIDEventCreateDigitizerFingerEvent(void *allocator, unsigned long timestamp, unsigned index,
-    unsigned identity, unsigned mask, double x, double y, double z, double pressure, double twist, BOOL range,
-    BOOL touch, unsigned options);
-extern void IOHIDEventAppendEvent(IOHIDEventRef parent, IOHIDEventRef child);
-extern void IOHIDEventSetIntegerValue(IOHIDEventRef event, unsigned field, long value);
-extern void IOHIDEventSetSenderID(IOHIDEventRef event, unsigned long sender);
-extern void BKSHIDEventSetDigitizerInfo(IOHIDEventRef event, unsigned context, unsigned char possible,
-                                        BOOL state_change, void *display, double initial, float max_force);
-extern void CFRelease(const void *);
-extern unsigned long mach_absolute_time(void);
-
-static void inject_touch(int action, double x, double y)
-{
-    id app = ask_id(objc_getClass("UIApplication"), "sharedApplication");
-    if (!app) return;
-    unsigned long now = mach_absolute_time();
-    BOOL touching = action != 1 && action != 3;
-    /* kIOHIDDigitizerEventRange 1, Touch 2, Position 4 */
-    unsigned mask = action == 2 ? 4 : 3;
-    IOHIDEventRef hand = IOHIDEventCreateDigitizerEvent(0, now, 3, 0, 0, mask, 0, x, y, 0, 0, 0, touching, touching, 0);
-    IOHIDEventSetIntegerValue(hand, 0xb0019, 1); /* kIOHIDEventFieldDigitizerIsDisplayIntegrated */
-    IOHIDEventSetSenderID(hand, 0x8000000817319372ul);
-    IOHIDEventRef finger = IOHIDEventCreateDigitizerFingerEvent(0, now, 1, 2, mask, x, y, 0, 0, 0, touching, touching, 0);
-    IOHIDEventAppendEvent(hand, finger);
-    CFRelease(finger);
-    /* backboardd tags the event with the render context of the window under the finger. */
-    id window = ask_id(app, "keyWindow");
-    typedef unsigned (*context_fn)(id, SEL);
-    unsigned context = window ? ((context_fn)objc_msgSend)(window, sel_registerName("_contextId")) : 0;
-    BKSHIDEventSetDigitizerInfo(hand, context, 0, 0, 0, 0, 0);
-    typedef void (*enqueue_fn)(id, SEL, IOHIDEventRef);
-    ((enqueue_fn)objc_msgSend)(app, sel_registerName("_enqueueHIDEvent:"), hand);
-    CFRelease(hand);
-}
-
-static void deliver_pointer_events(void)
-{
-    struct ios_metal_touch t;
-    double scale = 0;
-    /* One event per frame: Unity samples touches once per frame, so a press and its release must not
-     * arrive together. */
-    if (host(MTL_INPUT_POLL, &t) == 1) {
-        if (!scale) {
-            typedef double (*scale_fn)(id, SEL);
-            id screen = ask_id(objc_getClass("UIScreen"), "mainScreen");
-            scale = screen ? ((scale_fn)objc_msgSend)(screen, sel_registerName("scale")) : 0;
-            if (scale < 1) scale = 1;
-        }
-        inject_touch(t.action, t.x / scale, t.y / scale);
-    }
-}
-
-static void link_fire(id self, SEL cmd, id timer)
-{
-    (void)cmd; (void)timer;
-    struct display_link *l = state(self);
-    if (l->paused) return;
-    double now = CACurrentMediaTime();
-    l->duration = (l->interval > 0 ? l->interval : 1) / 60.0;
-    l->timestamp = now;
-    deliver_pointer_events();
-    typedef void (*call_fn)(id, SEL, id);
-    ((call_fn)objc_msgSend)(l->target, l->selector, self);
-}
-
-static id link_create(id cls, SEL cmd, id target, SEL selector)
-{
-    (void)cls; (void)cmd;
-    id object = make_object(link_class, sizeof(struct display_link));
-    struct display_link *l = state(object);
-    l->target = retain(target);
-    l->selector = selector;
-    l->interval = 1;
-    l->duration = 1.0 / 60.0;
-    return object;
-}
-
-static void link_add(id self, SEL cmd, id run_loop, id mode)
-{
-    (void)cmd;
-    struct display_link *l = state(self);
-    if (l->timer) return;
-    typedef id (*timer_fn)(id, SEL, double, id, SEL, id, BOOL);
-    typedef void (*add_fn)(id, SEL, id, id);
-    double period = (l->interval > 0 ? l->interval : 1) / 60.0;
-    l->timer = ((timer_fn)objc_msgSend)(objc_getClass("NSTimer"),
-        sel_registerName("timerWithTimeInterval:target:selector:userInfo:repeats:"), period, self,
-        sel_registerName("fire:"), 0, 1);
-    retain(l->timer);
-    l->run_loop = run_loop;
-    ((add_fn)objc_msgSend)(run_loop, sel_registerName("addTimer:forMode:"), l->timer, mode);
-}
-
-static void link_invalidate(id self, SEL cmd)
-{
-    (void)cmd;
-    struct display_link *l = state(self);
-    if (l->timer) { ask_id(l->timer, "invalidate"); ask_id(l->timer, "release"); l->timer = 0; }
-    if (l->target) { ask_id(l->target, "release"); l->target = 0; }
-}
-
-static void link_set_paused(id self, SEL cmd, BOOL p) { (void)cmd; (void)p; ((struct display_link *)state(self))->paused = p; }
-static BOOL link_paused(id self, SEL cmd) { (void)cmd; return ((struct display_link *)state(self))->paused; }
-static void link_set_interval(id self, SEL cmd, long n)
-{
-    (void)cmd;
-    struct display_link *l = state(self);
-    l->interval = n > 0 ? n : 1;
-    if (l->timer) { /* a new period needs a new timer */
-        id loop = l->run_loop;
-        typedef void (*remove_fn)(id, SEL);
-        ((remove_fn)objc_msgSend)(l->timer, sel_registerName("invalidate"));
-        ask_id(l->timer, "release");
-        l->timer = 0;
-        link_add(self, cmd, loop, make_string("kCFRunLoopCommonModes"));
-    }
-}
-static long link_interval(id self, SEL cmd) { (void)cmd; return ((struct display_link *)state(self))->interval; }
-static void link_set_preferred(id self, SEL cmd, long fps)
-{
-    (void)cmd;
-    link_set_interval(self, cmd, fps > 0 && fps < 60 ? 60 / fps : 1);
-    ((struct display_link *)state(self))->preferred = fps;
-}
-static long link_preferred(id self, SEL cmd) { (void)cmd; return ((struct display_link *)state(self))->preferred; }
-static double link_timestamp(id self, SEL cmd) { (void)cmd; return ((struct display_link *)state(self))->timestamp; }
-static double link_duration(id self, SEL cmd) { (void)cmd; return ((struct display_link *)state(self))->duration; }
-static double link_target(id self, SEL cmd)
-{
-    (void)cmd;
-    struct display_link *l = state(self);
-    return l->timestamp + l->duration;
-}
-
-static void install_display_link(void)
-{
-    Class real = objc_getClass("CADisplayLink");
-    if (!real || link_class) return;
-    link_class = define_class("LunaDisplayLink", 0);
-    METHOD(link_class, "fire:", link_fire, "v24@0:8@16");
-    METHOD(link_class, "addToRunLoop:forMode:", link_add, "v32@0:8@16@24");
-    METHOD(link_class, "removeFromRunLoop:forMode:", answer_void, "v32@0:8@16@24");
-    METHOD(link_class, "invalidate", link_invalidate, "v16@0:8");
-    METHOD(link_class, "setPaused:", link_set_paused, "v20@0:8B16");
-    METHOD(link_class, "isPaused", link_paused, "B16@0:8");
-    METHOD(link_class, "setFrameInterval:", link_set_interval, "v24@0:8q16");
-    METHOD(link_class, "frameInterval", link_interval, "q16@0:8");
-    METHOD(link_class, "setPreferredFramesPerSecond:", link_set_preferred, "v24@0:8q16");
-    METHOD(link_class, "preferredFramesPerSecond", link_preferred, "q16@0:8");
-    METHOD(link_class, "timestamp", link_timestamp, "d16@0:8");
-    METHOD(link_class, "duration", link_duration, "d16@0:8");
-    METHOD(link_class, "targetTimestamp", link_target, "d16@0:8");
-    objc_registerClassPair(link_class);
-    class_replaceMethod(object_getClass(real), sel_registerName("displayLinkWithTarget:selector:"), (IMP)link_create,
-                        "@32@0:8@16:24");
 }
 
 /*
@@ -1305,6 +1309,16 @@ static id layer_next_drawable(id layer, SEL cmd)
     typedef struct { double width, height; } size_t_;
     typedef size_t_ (*size_fn)(id, SEL);
     size_t_ size = ((size_fn)objc_msgSend)(layer, sel_registerName("drawableSize"));
+    /* An unset drawableSize leaves sizing to the layer. Its backing extent
+     * follows the current bounds in points and contentsScale on each acquire. */
+    if (size.width == 0 && size.height == 0) {
+        typedef struct { double x, y, width, height; } layer_rect;
+        typedef layer_rect (*bounds_fn)(id, SEL);
+        layer_rect bounds = ((bounds_fn)objc_msgSend)(layer, sel_registerName("bounds"));
+        double scale = ask_double(layer, "contentsScale");
+        size.width = bounds.width * scale;
+        size.height = bounds.height * scale;
+    }
     unsigned long format = ask_ulong(layer, "pixelFormat");
     if (!format) format = 80;
     if (size.width < 1 || size.height < 1) return 0;
@@ -1340,6 +1354,495 @@ static id layer_next_drawable(id layer, SEL cmd)
     return object;
 }
 
+/*
+ * The Metal descriptor objects. An app (or MetalANGLE) builds its textures, passes and pipelines by filling in
+ * descriptor objects: plain property bags. Each class below is a table of properties; the getter and setter of a
+ * property are the shared accessors for its kind, which find their property from the selector they were sent.
+ * An object keeps its properties in 8-byte slots after the isa; object properties are retained, and a property
+ * marked with a child class is created with the object (colorAttachments, depthAttachment, ...).
+ */
+extern int class_addIvar(Class, const char *, size_t, unsigned char, const char *);
+extern Class class_getSuperclass(Class);
+
+enum { K_OBJ, K_BOOL, K_U32, K_U64, K_F32, K_F64, K_CLEAR };
+
+struct prop {
+    const char *name;
+    unsigned char kind;
+    unsigned char slot;
+    unsigned long dflt;                  /* default bits for a scalar */
+    const char *child;                   /* class of the object created with the descriptor */
+    SEL get, get_alt, set;
+};
+
+#define F32_BITS_MAX 0x7f7fffffUL        /* FLT_MAX */
+#define F64_ONE 0x3ff0000000000000UL
+
+#define MAX_DESC_PROPS 24
+struct desc {
+    const char *name;
+    Class cls;
+    unsigned nprops, slots;
+    struct prop props[MAX_DESC_PROPS];
+    const char *element;                 /* an array class: the class of its elements */
+};
+
+#define STATE_OFFSET 8                   /* the slots follow the isa */
+#define ARRAY_LENGTH 32
+
+static struct desc descs[32];
+static unsigned desc_count;
+
+static unsigned long *slots_of(id self) { return (unsigned long *)((char *)self + STATE_OFFSET); }
+
+static struct desc *desc_of(id self)
+{
+    Class cls = object_getClass(self);
+    for (unsigned i = 0; i < desc_count; i++)
+        if (descs[i].cls == cls) return &descs[i];
+    return 0;
+}
+
+static struct prop *prop_for(id self, SEL cmd)
+{
+    struct desc *d = desc_of(self);
+    if (!d) return 0;
+    for (unsigned i = 0; i < d->nprops; i++)
+        if (d->props[i].get == cmd || d->props[i].get_alt == cmd || d->props[i].set == cmd) return &d->props[i];
+    return 0;
+}
+
+static void release_object(id object) { if (object) ask_id(object, "release"); }
+
+/* Getters and setters, one pair per kind. A slot holds the value in its low bytes. */
+static id get_obj(id self, SEL cmd) { struct prop *p = prop_for(self, cmd); return p ? (id)slots_of(self)[p->slot] : 0; }
+static void set_obj(id self, SEL cmd, id value)
+{
+    struct prop *p = prop_for(self, cmd);
+    if (!p) return;
+    retain(value);
+    release_object((id)slots_of(self)[p->slot]);
+    slots_of(self)[p->slot] = (unsigned long)value;
+}
+static BOOL get_bool(id self, SEL cmd) { struct prop *p = prop_for(self, cmd); return p ? (BOOL)(slots_of(self)[p->slot] != 0) : 0; }
+static void set_bool(id self, SEL cmd, BOOL value) { struct prop *p = prop_for(self, cmd); if (p) slots_of(self)[p->slot] = value != 0; }
+static unsigned get_u32(id self, SEL cmd) { struct prop *p = prop_for(self, cmd); return p ? (unsigned)slots_of(self)[p->slot] : 0; }
+static void set_u32(id self, SEL cmd, unsigned value) { struct prop *p = prop_for(self, cmd); if (p) slots_of(self)[p->slot] = value; }
+static unsigned long get_u64(id self, SEL cmd)
+{
+    struct prop *p = prop_for(self, cmd);
+    return p ? slots_of(self)[p->slot] : 0;
+}
+static void set_u64(id self, SEL cmd, unsigned long value) { struct prop *p = prop_for(self, cmd); if (p) slots_of(self)[p->slot] = value; }
+static float get_f32(id self, SEL cmd)
+{
+    struct prop *p = prop_for(self, cmd);
+    float v = 0;
+    if (p) memcpy(&v, &slots_of(self)[p->slot], 4);
+    return v;
+}
+static void set_f32(id self, SEL cmd, float value) { struct prop *p = prop_for(self, cmd); if (p) { slots_of(self)[p->slot] = 0; memcpy(&slots_of(self)[p->slot], &value, 4); } }
+static double get_f64(id self, SEL cmd)
+{
+    struct prop *p = prop_for(self, cmd);
+    double v = 0;
+    if (p) memcpy(&v, &slots_of(self)[p->slot], 8);
+    return v;
+}
+static void set_f64(id self, SEL cmd, double value) { struct prop *p = prop_for(self, cmd); if (p) memcpy(&slots_of(self)[p->slot], &value, 8); }
+struct clear_color { double red, green, blue, alpha; };
+static struct clear_color get_clear(id self, SEL cmd)
+{
+    struct prop *p = prop_for(self, cmd);
+    struct clear_color c = {0, 0, 0, 0};
+    if (p) memcpy(&c, &slots_of(self)[p->slot], sizeof c);
+    return c;
+}
+static void set_clear(id self, SEL cmd, struct clear_color value) { struct prop *p = prop_for(self, cmd); if (p) memcpy(&slots_of(self)[p->slot], &value, sizeof value); }
+
+static id new_instance(const char *class_name)
+{
+    id cls = objc_getClass(class_name);
+    return cls ? ask_id(ask_id(cls, "alloc"), "init") : 0;
+}
+
+/* -init: scalar defaults, and the children a descriptor owns. */
+static id desc_init(id self, SEL cmd)
+{
+    (void)cmd;
+    struct desc *d = desc_of(self);
+    unsigned long *s = slots_of(self);
+    for (unsigned i = 0; d && i < d->nprops; i++) {
+        struct prop *p = &d->props[i];
+        if (p->kind == K_OBJ && p->child) s[p->slot] = (unsigned long)new_instance(p->child);
+        else if (p->kind == K_CLEAR) { struct clear_color c = {0, 0, 0, 1}; memcpy(&s[p->slot], &c, sizeof c); }
+        else if (p->kind != K_OBJ) s[p->slot] = p->dflt;
+    }
+    return self;
+}
+
+static void desc_dealloc(id self, SEL cmd)
+{
+    struct desc *d = desc_of(self);
+    unsigned long *s = slots_of(self);
+    for (unsigned i = 0; d && i < d->nprops; i++)
+        if (d->props[i].kind == K_OBJ) release_object((id)s[d->props[i].slot]);
+    struct objc_super sup = {self, class_getSuperclass(object_getClass(self))};
+    if (!sup.super_class) sup.super_class = objc_getClass("NSObject");   /* a class the app only names has no superclass */
+    objc_msgSendSuper(&sup, cmd);
+}
+
+/* -reset: back to the state -init left it in. */
+static void desc_reset(id self, SEL cmd)
+{
+    struct desc *d = desc_of(self);
+    unsigned long *s = slots_of(self);
+    for (unsigned i = 0; d && i < d->nprops; i++)
+        if (d->props[i].kind == K_OBJ) { release_object((id)s[d->props[i].slot]); s[d->props[i].slot] = 0; }
+    desc_init(self, cmd);
+}
+
+static id desc_copy(id self, SEL cmd)
+{
+    (void)cmd;
+    struct desc *d = desc_of(self);
+    id copy = ask_id(ask_id((id)object_getClass(self), "alloc"), "init");
+    unsigned long *from = slots_of(self), *to = slots_of(copy);
+    for (unsigned i = 0; d && i < d->nprops; i++) {
+        struct prop *p = &d->props[i];
+        unsigned n = p->kind == K_CLEAR ? 4 : 1;
+        if (p->kind == K_OBJ) {
+            id value = (id)from[p->slot];
+            id duplicate = !value ? 0 : p->child ? ask_id(value, "copy") : retain(value);
+            release_object((id)to[p->slot]);
+            to[p->slot] = (unsigned long)duplicate;
+        } else for (unsigned k = 0; k < n; k++) to[p->slot + k] = from[p->slot + k];
+    }
+    return copy;
+}
+static id desc_copy_with_zone(id self, SEL cmd, void *zone) { (void)zone; return desc_copy(self, cmd); }
+
+static id factory_plain(id cls, SEL cmd)               /* +renderPassDescriptor, +vertexDescriptor, ... */
+{
+    (void)cmd;
+    return ask_id(ask_id(ask_id(cls, "alloc"), "init"), "autorelease");
+}
+
+/* An array of descriptors (colorAttachments, attributes, ...): the elements appear when first asked for. */
+static id array_at(id self, SEL cmd, unsigned long index)
+{
+    (void)cmd;
+    struct desc *d = desc_of(self);
+    if (!d || index >= ARRAY_LENGTH) return 0;
+    unsigned long *s = slots_of(self);
+    if (!s[index]) s[index] = (unsigned long)new_instance(d->element);
+    return (id)s[index];
+}
+static void array_set(id self, SEL cmd, id value, unsigned long index)
+{
+    (void)cmd;
+    if (index >= ARRAY_LENGTH) return;
+    unsigned long *s = slots_of(self);
+    retain(value);
+    release_object((id)s[index]);
+    s[index] = (unsigned long)value;
+}
+static void array_dealloc(id self, SEL cmd)
+{
+    unsigned long *s = slots_of(self);
+    for (unsigned i = 0; i < ARRAY_LENGTH; i++) release_object((id)s[i]);
+    struct objc_super sup = {self, class_getSuperclass(object_getClass(self))};
+    if (!sup.super_class) sup.super_class = objc_getClass("NSObject");
+    objc_msgSendSuper(&sup, cmd);
+}
+static id array_copy(id self, SEL cmd)
+{
+    (void)cmd;
+    id copy = ask_id(ask_id((id)object_getClass(self), "alloc"), "init");
+    unsigned long *from = slots_of(self), *to = slots_of(copy);
+    for (unsigned i = 0; i < ARRAY_LENGTH; i++) to[i] = from[i] ? (unsigned long)ask_id((id)from[i], "copy") : 0;
+    return copy;
+}
+static id array_copy_with_zone(id self, SEL cmd, void *zone) { (void)zone; return array_copy(self, cmd); }
+static id array_init(id self, SEL cmd) { (void)cmd; return self; }
+
+/* Registration. */
+static void make_selector_names(struct prop *p, int is_bool)
+{
+    char name[96], set[96];
+    unsigned long n = length(p->name);
+    memcpy(set, "set", 3);
+    memcpy(set + 3, p->name, n);
+    if (set[3] >= 'a' && set[3] <= 'z') set[3] -= 32;
+    set[3 + n] = ':';
+    set[4 + n] = 0;
+    p->set = sel_registerName(set);
+    p->get = sel_registerName(p->name);
+    p->get_alt = 0;
+    if (is_bool) {                                       /* isBlendingEnabled for blendingEnabled */
+        memcpy(name, "is", 2);
+        memcpy(name + 2, p->name, n + 1);
+        if (name[2] >= 'a' && name[2] <= 'z') name[2] -= 32;
+        p->get_alt = sel_registerName(name);
+    }
+}
+
+static struct desc *add_desc(const char *name)
+{
+    Class cls = objc_getClass(name);
+    if (!cls || desc_count == sizeof descs / sizeof *descs) return 0;     /* the app never names the class */
+    struct desc *d = &descs[desc_count++];
+    memset(d, 0, sizeof *d);
+    d->name = name;
+    d->cls = cls;
+    return d;
+}
+
+static void add_prop(struct desc *d, const char *name, unsigned char kind, unsigned long dflt, const char *child)
+{
+    if (!d || d->nprops == MAX_DESC_PROPS) return;
+    struct prop *p = &d->props[d->nprops++];
+    p->name = name;
+    p->kind = kind;
+    p->slot = d->slots;
+    p->dflt = dflt;
+    p->child = child;
+    d->slots += kind == K_CLEAR ? 4 : 1;
+    make_selector_names(p, kind == K_BOOL);
+}
+
+/* Another name for the property most recently added (rasterSampleCount for sampleCount). */
+static void add_alias(struct desc *d, const char *name)
+{
+    if (!d || d->nprops == MAX_DESC_PROPS) return;
+    struct prop *last = &d->props[d->nprops - 1], *p = &d->props[d->nprops++];
+    *p = *last;
+    p->name = name;
+    make_selector_names(p, last->kind == K_BOOL);
+    p->slot = last->slot;
+}
+
+static void install_accessors(struct desc *d)
+{
+    Class cls = d->cls;
+    for (unsigned i = 0; i < d->nprops; i++) {
+        struct prop *p = &d->props[i];
+        IMP get = 0, set = 0;
+        const char *get_types = "@16@0:8", *set_types = "v24@0:8@16";
+        switch (p->kind) {
+        case K_OBJ: get = (IMP)get_obj; set = (IMP)set_obj; break;
+        case K_BOOL: get = (IMP)get_bool; set = (IMP)set_bool; get_types = "B16@0:8"; set_types = "v20@0:8B16"; break;
+        case K_U32: get = (IMP)get_u32; set = (IMP)set_u32; get_types = "I16@0:8"; set_types = "v20@0:8I16"; break;
+        case K_U64: get = (IMP)get_u64; set = (IMP)set_u64; get_types = "Q16@0:8"; set_types = "v24@0:8Q16"; break;
+        case K_F32: get = (IMP)get_f32; set = (IMP)set_f32; get_types = "f16@0:8"; set_types = "v20@0:8f16"; break;
+        case K_F64: get = (IMP)get_f64; set = (IMP)set_f64; get_types = "d16@0:8"; set_types = "v24@0:8d16"; break;
+        case K_CLEAR: get = (IMP)get_clear; set = (IMP)set_clear; get_types = "{?=dddd}16@0:8"; set_types = "v48@0:8{?=dddd}16"; break;
+        }
+        class_replaceMethod(cls, p->get, get, get_types);
+        if (p->get_alt) class_replaceMethod(cls, p->get_alt, get, get_types);
+        class_replaceMethod(cls, p->set, set, set_types);
+    }
+    class_addIvar(cls, "_properties", (size_t)d->slots * 8, 3, "?");
+    class_replaceMethod(cls, sel_registerName("init"), (IMP)desc_init, "@16@0:8");
+    class_replaceMethod(cls, sel_registerName("dealloc"), (IMP)desc_dealloc, "v16@0:8");
+    class_replaceMethod(cls, sel_registerName("reset"), (IMP)desc_reset, "v16@0:8");
+    class_replaceMethod(cls, sel_registerName("copy"), (IMP)desc_copy, "@16@0:8");
+    class_replaceMethod(cls, sel_registerName("copyWithZone:"), (IMP)desc_copy_with_zone, "@24@0:8^v16");
+}
+
+static void install_array(const char *name, const char *element)
+{
+    struct desc *d = add_desc(name);
+    if (!d) return;
+    d->element = element;
+    class_addIvar(d->cls, "_elements", ARRAY_LENGTH * 8, 3, "?");
+    class_replaceMethod(d->cls, sel_registerName("init"), (IMP)array_init, "@16@0:8");
+    class_replaceMethod(d->cls, sel_registerName("objectAtIndexedSubscript:"), (IMP)array_at, "@24@0:8Q16");
+    class_replaceMethod(d->cls, sel_registerName("setObject:atIndexedSubscript:"), (IMP)array_set, "v32@0:8@16Q24");
+    class_replaceMethod(d->cls, sel_registerName("dealloc"), (IMP)array_dealloc, "v16@0:8");
+    class_replaceMethod(d->cls, sel_registerName("copy"), (IMP)array_copy, "@16@0:8");
+    class_replaceMethod(d->cls, sel_registerName("copyWithZone:"), (IMP)array_copy_with_zone, "@24@0:8^v16");
+}
+
+/* +texture2DDescriptorWithPixelFormat:width:height:mipmapped: and +textureCubeDescriptorWithPixelFormat:size:mipmapped: */
+static unsigned long mip_levels(unsigned long width, unsigned long height)
+{
+    unsigned long largest = width > height ? width : height, levels = 1;
+    while (largest > 1) { largest >>= 1; levels++; }
+    return levels;
+}
+static id texture_descriptor(id cls, unsigned long type, unsigned long format, unsigned long width, unsigned long height, BOOL mipmapped)
+{
+    id d = factory_plain(cls, 0);
+    typedef void (*set_u)(id, SEL, unsigned long);
+    set_u set = (set_u)objc_msgSend;
+    set(d, sel_registerName("setTextureType:"), type);
+    set(d, sel_registerName("setPixelFormat:"), format);
+    set(d, sel_registerName("setWidth:"), width);
+    set(d, sel_registerName("setHeight:"), height);
+    set(d, sel_registerName("setMipmapLevelCount:"), mipmapped ? mip_levels(width, height) : 1);
+    return d;
+}
+static id factory_texture_2d(id cls, SEL cmd, unsigned long format, unsigned long width, unsigned long height, BOOL mipmapped)
+{
+    (void)cmd;
+    return texture_descriptor(cls, 2 /* MTLTextureType2D */, format, width, height, mipmapped);
+}
+static id factory_texture_cube(id cls, SEL cmd, unsigned long format, unsigned long size, BOOL mipmapped)
+{
+    (void)cmd;
+    return texture_descriptor(cls, 5 /* MTLTextureTypeCube */, format, size, size, mipmapped);
+}
+
+/* MTLFunctionConstantValues: the values a specialised function is built with, kept as-is. */
+static void constants_ignore(id self, SEL cmd) { (void)self; (void)cmd; }
+static struct ios_metal_constants *constants_of(id self) { return (struct ios_metal_constants *)slots_of(self); }
+static void constants_set(id self, SEL cmd, const void *value, unsigned long type, unsigned long index)
+{
+    (void)cmd;
+    struct ios_metal_constants *c = constants_of(self);
+    unsigned i = 0;
+    while (i < c->count && c->item[i].index != index) i++;
+    if (i == c->count) {
+        if (c->count == IOS_METAL_CONSTANTS) return;
+        c->count++;
+    }
+    c->item[i].index = (uint32_t)index;
+    c->item[i].type = (uint32_t)type;
+    c->item[i].value = 0;
+    memcpy(&c->item[i].value, value, type == 53 /* MTLDataTypeBool */ ? 1 : 4);
+}
+static void constants_reset(id self, SEL cmd) { (void)cmd; constants_of(self)->count = 0; }
+static void *constants_pointer(id self, SEL cmd) { (void)cmd; return constants_of(self); }
+
+#define U(name, dflt) add_prop(d, name, K_U64, dflt, 0)
+#define OBJ(name) add_prop(d, name, K_OBJ, 0, 0)
+#define CHILD(name, cls) add_prop(d, name, K_OBJ, 0, cls)
+#define BL(name, dflt) add_prop(d, name, K_BOOL, dflt, 0)
+
+static void attachment_base(struct desc *d)
+{
+    OBJ("texture"); U("level", 0); U("slice", 0); U("depthPlane", 0);
+    OBJ("resolveTexture"); U("resolveLevel", 0); U("resolveSlice", 0); U("resolveDepthPlane", 0);
+    U("loadAction", 0); U("storeAction", 0); U("storeActionOptions", 0);
+}
+
+static void install_descriptors(void)
+{
+    static int done;
+    if (done) return;
+    done = 1;
+    struct desc *d;
+
+    d = add_desc("MTLTextureDescriptor");
+    if (d) {
+        U("textureType", 2); U("pixelFormat", 0); U("width", 1); U("height", 1); U("depth", 1);
+        U("mipmapLevelCount", 1); U("sampleCount", 1); U("arrayLength", 1); U("resourceOptions", 0);
+        U("cpuCacheMode", 0); U("storageMode", 0); U("hazardTrackingMode", 0); U("usage", 1);
+        add_prop(d, "swizzle", K_U32, 0x05040302, 0); BL("allowGPUOptimizedContents", 1);
+        install_accessors(d);
+        class_replaceMethod(object_getClass(d->cls), sel_registerName("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),
+                            (IMP)factory_texture_2d, "@40@0:8Q16Q24Q32B40");
+        class_replaceMethod(object_getClass(d->cls), sel_registerName("textureCubeDescriptorWithPixelFormat:size:mipmapped:"),
+                            (IMP)factory_texture_cube, "@32@0:8Q16Q24B32");
+    }
+    d = add_desc("MTLSamplerDescriptor");
+    if (d) {
+        U("minFilter", 0); U("magFilter", 0); U("mipFilter", 0);
+        U("sAddressMode", 0); U("tAddressMode", 0); U("rAddressMode", 0);
+        U("maxAnisotropy", 1); U("borderColor", 0); BL("normalizedCoordinates", 1);
+        add_prop(d, "lodMinClamp", K_F32, 0, 0); add_prop(d, "lodMaxClamp", K_F32, F32_BITS_MAX, 0);
+        BL("lodAverage", 0); U("compareFunction", 0); BL("supportArgumentBuffers", 0); OBJ("label");
+        install_accessors(d);
+    }
+    install_array("MTLRenderPassColorAttachmentDescriptorArray", "MTLRenderPassColorAttachmentDescriptor");
+    d = add_desc("MTLRenderPassColorAttachmentDescriptor");
+    if (d) { attachment_base(d); add_prop(d, "clearColor", K_CLEAR, 0, 0); install_accessors(d); }
+    d = add_desc("MTLRenderPassDepthAttachmentDescriptor");
+    if (d) { attachment_base(d); add_prop(d, "clearDepth", K_F64, F64_ONE, 0); U("depthResolveFilter", 0); install_accessors(d); }
+    d = add_desc("MTLRenderPassStencilAttachmentDescriptor");
+    if (d) { attachment_base(d); add_prop(d, "clearStencil", K_U32, 0, 0); U("stencilResolveFilter", 0); install_accessors(d); }
+    d = add_desc("MTLRenderPassDescriptor");
+    if (d) {
+        CHILD("colorAttachments", "MTLRenderPassColorAttachmentDescriptorArray");
+        CHILD("depthAttachment", "MTLRenderPassDepthAttachmentDescriptor");
+        CHILD("stencilAttachment", "MTLRenderPassStencilAttachmentDescriptor");
+        OBJ("visibilityResultBuffer"); U("renderTargetArrayLength", 0); U("renderTargetWidth", 0); U("renderTargetHeight", 0);
+        U("defaultRasterSampleCount", 0); OBJ("rasterizationRateMap");
+        install_accessors(d);
+        class_replaceMethod(object_getClass(d->cls), sel_registerName("renderPassDescriptor"), (IMP)factory_plain, "@16@0:8");
+    }
+    install_array("MTLRenderPipelineColorAttachmentDescriptorArray", "MTLRenderPipelineColorAttachmentDescriptor");
+    d = add_desc("MTLRenderPipelineColorAttachmentDescriptor");
+    if (d) {
+        U("pixelFormat", 0); BL("blendingEnabled", 0);
+        U("sourceRGBBlendFactor", 1); U("destinationRGBBlendFactor", 0); U("rgbBlendOperation", 0);
+        U("sourceAlphaBlendFactor", 1); U("destinationAlphaBlendFactor", 0); U("alphaBlendOperation", 0);
+        U("writeMask", 15);
+        install_accessors(d);
+    }
+    install_array("MTLVertexAttributeDescriptorArray", "MTLVertexAttributeDescriptor");
+    d = add_desc("MTLVertexAttributeDescriptor");
+    if (d) { U("format", 0); U("offset", 0); U("bufferIndex", 0); install_accessors(d); }
+    install_array("MTLVertexBufferLayoutDescriptorArray", "MTLVertexBufferLayoutDescriptor");
+    d = add_desc("MTLVertexBufferLayoutDescriptor");
+    if (d) { U("stride", 0); U("stepFunction", 1); U("stepRate", 1); install_accessors(d); }
+    d = add_desc("MTLVertexDescriptor");
+    if (d) {
+        CHILD("attributes", "MTLVertexAttributeDescriptorArray");
+        CHILD("layouts", "MTLVertexBufferLayoutDescriptorArray");
+        install_accessors(d);
+        class_replaceMethod(object_getClass(d->cls), sel_registerName("vertexDescriptor"), (IMP)factory_plain, "@16@0:8");
+    }
+    install_array("MTLPipelineBufferDescriptorArray", "MTLPipelineBufferDescriptor");
+    d = add_desc("MTLPipelineBufferDescriptor");
+    if (d) { U("mutability", 0); install_accessors(d); }
+    d = add_desc("MTLRenderPipelineDescriptor");
+    if (d) {
+        OBJ("label"); OBJ("vertexFunction"); OBJ("fragmentFunction"); OBJ("vertexDescriptor");
+        CHILD("colorAttachments", "MTLRenderPipelineColorAttachmentDescriptorArray");
+        CHILD("vertexBuffers", "MTLPipelineBufferDescriptorArray");
+        CHILD("fragmentBuffers", "MTLPipelineBufferDescriptorArray");
+        U("depthAttachmentPixelFormat", 0); U("stencilAttachmentPixelFormat", 0);
+        U("sampleCount", 1); add_alias(d, "rasterSampleCount");
+        BL("alphaToCoverageEnabled", 0); BL("alphaToOneEnabled", 0); BL("rasterizationEnabled", 1);
+        U("inputPrimitiveTopology", 0); BL("supportIndirectCommandBuffers", 0); OBJ("binaryArchives");
+        install_accessors(d);
+    }
+    d = add_desc("MTLStencilDescriptor");
+    if (d) {
+        U("stencilCompareFunction", 7); U("stencilFailureOperation", 0); U("depthFailureOperation", 0);
+        U("depthStencilPassOperation", 0);
+        add_prop(d, "readMask", K_U32, 0xffffffffUL, 0); add_prop(d, "writeMask", K_U32, 0xffffffffUL, 0);
+        install_accessors(d);
+    }
+    d = add_desc("MTLDepthStencilDescriptor");
+    if (d) {
+        U("depthCompareFunction", 7); BL("depthWriteEnabled", 0);
+        CHILD("frontFaceStencil", "MTLStencilDescriptor"); CHILD("backFaceStencil", "MTLStencilDescriptor"); OBJ("label");
+        install_accessors(d);
+    }
+    d = add_desc("MTLCompileOptions");
+    if (d) {
+        OBJ("preprocessorMacros"); BL("fastMathEnabled", 1); U("languageVersion", 0x10000 | 2);
+        BL("preserveInvariance", 0); U("libraryType", 0); OBJ("installName");
+        install_accessors(d);
+    }
+    d = add_desc("MTLFunctionConstantValues");
+    if (d) {
+        d->slots = (sizeof(struct ios_metal_constants) + 7) / 8;
+        install_accessors(d);
+        class_replaceMethod(d->cls, sel_registerName("setConstantValue:type:atIndex:"), (IMP)constants_set, "v36@0:8r^v16Q24Q32");
+        class_replaceMethod(d->cls, sel_registerName("setConstantValue:type:withName:"), (IMP)constants_ignore, "v40@0:8r^v16Q24@32");
+        class_replaceMethod(d->cls, sel_registerName("reset"), (IMP)constants_reset, "v16@0:8");
+        class_replaceMethod(d->cls, sel_registerName("lunaConstants"), (IMP)constants_pointer, "^v16@0:8");
+    }
+}
+#undef U
+#undef OBJ
+#undef CHILD
+#undef BL
+
 static void install_layer(void)
 {
     Class layer = objc_getClass("CAMetalLayer");
@@ -1351,10 +1854,18 @@ static id device_object;
 
 static id host_default_device(void)
 {
-    if (device_object) return device_object;
+    if (device_object) return retain(device_object);
     Class cls = define_class("LunaMTLDevice", "MTLDevice");
     METHOD(cls, "name", device_name, "@16@0:8");
     METHOD(cls, "supportsFeatureSet:", device_supports_feature_set, "B24@0:8q16");
+    METHOD(cls, "maxBufferLength", device_max_buffer_length, "Q16@0:8");
+    METHOD(cls, "supports32BitFloatFiltering", device_yes, "B16@0:8");     /* the host GL filters float textures */
+    METHOD(cls, "supports32BitMSAA", device_no, "B16@0:8");
+    METHOD(cls, "supportsPullModelInterpolation", device_no, "B16@0:8");
+    METHOD(cls, "isDepth24Stencil8PixelFormatSupported", device_no, "B16@0:8");
+    METHOD(cls, "isLowPower", device_no, "B16@0:8");
+    METHOD(cls, "isHeadless", device_no, "B16@0:8");
+    METHOD(cls, "supportsFamily:", device_supports_family, "B24@0:8q16");
     METHOD(cls, "supportsTextureSampleCount:", device_supports_sample_count, "B24@0:8Q16");
     METHOD(cls, "newCommandQueue", device_new_queue, "@16@0:8");
     METHOD(cls, "newCommandQueueWithMaxCommandBufferCount:", device_new_queue, "@24@0:8Q16");
@@ -1364,16 +1875,18 @@ static id host_default_device(void)
     METHOD(cls, "newTextureWithDescriptor:", device_new_texture, "@24@0:8@16");
     METHOD(cls, "newTextureWithDescriptor:iosurface:plane:", device_new_texture_iosurface, "@40@0:8@16^{__IOSurface=}24Q32");
     METHOD(cls, "newSamplerStateWithDescriptor:", device_new_sampler, "@24@0:8@16");
+    METHOD(cls, "newDefaultLibrary", device_new_default_library, "@16@0:8");
+    METHOD(cls, "newLibraryWithData:error:", device_new_library_with_data, "@32@0:8@16^@24");
     METHOD(cls, "newLibraryWithSource:options:error:", device_new_library_with_source, "@40@0:8@16@24^@32");
     METHOD(cls, "newRenderPipelineStateWithDescriptor:error:", device_new_pipeline, "@32@0:8@16^@24");
     METHOD(cls, "newRenderPipelineStateWithDescriptor:options:reflection:error:", device_new_pipeline, "@48@0:8@16Q24^@32^@40");
     METHOD(cls, "newDepthStencilStateWithDescriptor:", device_new_depthstencil, "@24@0:8@16");
     objc_registerClassPair(cls);
     device_object = make_object(cls, 0);
+    install_descriptors();
     install_layer();
-    install_display_link();
     say("device created", 0);
-    return device_object;
+    return retain(device_object);
 }
 
 extern id MTLCreateSystemDefaultDevice(void);
@@ -1384,8 +1897,244 @@ __attribute__((used, section("__DATA,__interpose")))
 static const struct interpose interpose_default_device = {(const void *)host_default_device,
                                                           (const void *)MTLCreateSystemDefaultDevice};
 
-__attribute__((constructor))
-static void host_install_display_link(void)
+/*
+ * Runtime entry points that iOS 11 to 15 added to libobjc and libSystem. The system image is iOS 10, while
+ * an app built for iOS 15 calls them directly (compilers emit objc_alloc_init for [[C alloc] init], and so
+ * on). The loader binds the app's calls to them with a flat lookup when the system library lacks them.
+ * Each does exactly what the newer runtime's does through the message sends the iOS 10 runtime has.
+ */
+typedef struct { long sec, nsec; } compat_timespec;
+typedef struct { long sec; int usec; } compat_timeval;
+extern int *__error(void);
+extern int futimes(int, const compat_timeval *);
+extern int utimes(const char *, const compat_timeval *);
+extern int gettimeofday(compat_timeval *, void *);
+
+typedef id (*compat_send0)(id, SEL);
+typedef id (*compat_send1)(id, SEL, id);
+typedef BOOL (*compat_send1b)(id, SEL, id);
+
+id objc_alloc(id cls) { return ((compat_send0)objc_msgSend)(cls, sel_registerName("alloc")); }
+id objc_alloc_init(id cls)
 {
-    install_display_link();
+    return ((compat_send0)objc_msgSend)(objc_alloc(cls), sel_registerName("init"));
+}
+id objc_opt_new(id cls) { return cls ? ((compat_send0)objc_msgSend)(cls, sel_registerName("new")) : 0; }
+id objc_opt_class(id object) { return object ? ((compat_send0)objc_msgSend)(object, sel_registerName("class")) : 0; }
+id objc_opt_self(id object) { return object ? ((compat_send0)objc_msgSend)(object, sel_registerName("self")) : 0; }
+BOOL objc_opt_isKindOfClass(id object, id cls)
+{
+    return object ? ((compat_send1b)objc_msgSend)(object, sel_registerName("isKindOfClass:"), cls) : 0;
+}
+BOOL objc_opt_respondsToSelector(id object, SEL selector)
+{
+    return object ? ((compat_send1b)objc_msgSend)(object, sel_registerName("respondsToSelector:"), (id)selector) : 0;
+}
+
+/* The stack is mapped whole: there are no guard pages to probe. */
+__asm__(".globl ___chkstk_darwin\n___chkstk_darwin:\n\tret\n");
+
+static int compat_times(const compat_timespec *times, compat_timeval out[2])
+{
+    compat_timeval now;
+    gettimeofday(&now, 0);
+    for (int i = 0; i < 2; i++) {
+        if (!times || times[i].nsec == -1 /* UTIME_NOW */) out[i] = now;
+        else if (times[i].nsec == -2 /* UTIME_OMIT */) return -1;
+        else out[i] = (compat_timeval){times[i].sec, (int)(times[i].nsec/1000)};
+    }
+    return 0;
+}
+
+int futimens(int fd, const compat_timespec *times)
+{
+    compat_timeval tv[2];
+    return compat_times(times, tv) ? (*__error() = 22, -1) : futimes(fd, tv);
+}
+
+int utimensat(int dirfd, const char *path, const compat_timespec *times, int flags)
+{
+    compat_timeval tv[2];
+    (void)flags;
+    if (dirfd != -2 /* AT_FDCWD */ && path[0] != '/') return *__error() = 38, -1;
+    return compat_times(times, tv) ? (*__error() = 22, -1) : utimes(path, tv);
+}
+
+/*
+ * Constant objects that compilers for iOS 14 and later emit in the app's own data (@[...], @{...}, @42 with
+ * constant elements) and the framework constants such code names. They are classes and data of the newer
+ * Foundation, CoreFoundation, UIKit and Security. The layouts are the compiler's:
+ *   NSConstantArray         { isa, count, id *objects }
+ *   NSConstantDictionary    { isa, flags, count, id *keys, id *objects }   (no slot is empty)
+ *   NSConstantIntegerNumber { isa, const char *encoding, int64 value }
+ */
+struct compat_class { void *isa, *superclass, *cache, *vtable; uintptr_t bits; };
+struct compat_ro {
+    uint32_t flags, start, size, reserved;
+    const void *ivar_layout; const char *name; const void *methods, *protocols, *ivars, *weak_layout, *properties;
+};
+struct compat_method { const char *name, *types; IMP imp; };
+struct compat_methods { uint32_t entsize, count; struct compat_method method[24]; };
+extern Class objc_readClassPair(Class, const void *);
+extern id objc_autoreleaseReturnValue(id);
+extern int printf(const char *, ...);
+
+#define COMPAT_WORD(self, n) (((uintptr_t *)(self))[n])
+
+static id compat_raise(const char *reason)
+{
+    typedef id (*raise_fn)(id, SEL, id, id);
+    ((raise_fn)objc_msgSend)(objc_getClass("NSException"), sel_registerName("raise:format:"),
+                             make_string("NSRangeException"), make_string(reason));
+    return 0;
+}
+
+static uintptr_t array_count(id self, SEL cmd) { (void)cmd; return COMPAT_WORD(self, 1); }
+static id array_object(id self, SEL cmd, uintptr_t index)
+{
+    (void)cmd;
+    return index < COMPAT_WORD(self, 1) ? ((id *)COMPAT_WORD(self, 2))[index] : compat_raise("index beyond bounds");
+}
+
+static uintptr_t dict_count(id self, SEL cmd) { (void)cmd; return COMPAT_WORD(self, 2); }
+static id dict_object(id self, SEL cmd, id key)
+{
+    (void)cmd;
+    if (!key) return 0;
+    id *keys = (id *)COMPAT_WORD(self, 3), *objects = (id *)COMPAT_WORD(self, 4);
+    for (uintptr_t i = 0; i < COMPAT_WORD(self, 2); i++)
+        if (keys[i] == key || ((compat_send1b)objc_msgSend)(key, sel_registerName("isEqual:"), keys[i])) return objects[i];
+    return 0;
+}
+static id dict_keys(id self, SEL cmd)
+{
+    typedef id (*make_fn)(id, SEL, const id *, uintptr_t);
+    (void)cmd;
+    id keys = ((make_fn)objc_msgSend)(objc_getClass("NSArray"), sel_registerName("arrayWithObjects:count:"),
+                                      (const id *)COMPAT_WORD(self, 3), COMPAT_WORD(self, 2));
+    return ((compat_send0)objc_msgSend)(keys, sel_registerName("objectEnumerator"));
+}
+
+static int64_t number_value(id self) { return (int64_t)COMPAT_WORD(self, 2); }
+static const char *number_type(id self, SEL cmd) { (void)cmd; return (const char *)COMPAT_WORD(self, 1); }
+static int64_t number_long(id self, SEL cmd) { (void)cmd; return number_value(self); }
+static int32_t number_int(id self, SEL cmd) { (void)cmd; return (int32_t)number_value(self); }
+static double number_double(id self, SEL cmd) { (void)cmd; return (double)number_value(self); }
+static float number_float(id self, SEL cmd) { (void)cmd; return (float)number_value(self); }
+static BOOL number_bool(id self, SEL cmd) { (void)cmd; return number_value(self) != 0; }
+static void number_get(id self, SEL cmd, void *out)
+{
+    (void)cmd;
+    int64_t v = number_value(self);
+    switch (number_type(self, 0)[0]) {
+    case 'c': case 'C': case 'B': *(int8_t *)out = (int8_t)v; break;
+    case 's': case 'S': *(int16_t *)out = (int16_t)v; break;
+    case 'i': case 'I': *(int32_t *)out = (int32_t)v; break;
+    default: *(int64_t *)out = v;
+    }
+}
+static uintptr_t number_hash(id self, SEL cmd) { (void)cmd; return (uintptr_t)number_value(self); }
+static BOOL number_equal(id self, SEL cmd, id other)
+{
+    (void)cmd;
+    if (!other || !((compat_send1b)objc_msgSend)(other, sel_registerName("isKindOfClass:"), objc_getClass("NSNumber")))
+        return 0;
+    typedef int64_t (*value_fn)(id, SEL);
+    return ((value_fn)objc_msgSend)(other, sel_registerName("longLongValue")) == number_value(self);
+}
+static long number_compare(id self, SEL cmd, id other)
+{
+    (void)cmd;
+    typedef int64_t (*value_fn)(id, SEL);
+    int64_t a = number_value(self), b = ((value_fn)objc_msgSend)(other, sel_registerName("longLongValue"));
+    return a < b ? -1 : a > b;
+}
+static id number_description(id self, SEL cmd)
+{
+    char text[24];
+    (void)cmd;
+    int64_t v = number_value(self);
+    unsigned n = 0, i = 0;
+    uint64_t u = v < 0 ? -(uint64_t)v : (uint64_t)v;
+    char digits[24];
+    do { digits[i++] = '0'+(char)(u % 10); u /= 10; } while (u);
+    if (v < 0) text[n++] = '-';
+    while (i) text[n++] = digits[--i];
+    text[n] = 0;
+    return make_string(text);
+}
+
+#define METHOD(sel, types, imp) {sel, types, (IMP)(imp)}
+static const struct compat_methods array_methods = {24, 2, {
+    METHOD("count", "Q16@0:8", array_count), METHOD("objectAtIndex:", "@24@0:8Q16", array_object)}};
+static const struct compat_methods dict_methods = {24, 3, {
+    METHOD("count", "Q16@0:8", dict_count), METHOD("objectForKey:", "@24@0:8@16", dict_object),
+    METHOD("keyEnumerator", "@16@0:8", dict_keys)}};
+static const struct compat_methods number_methods = {24, 20, {
+    METHOD("objCType", "r*16@0:8", number_type), METHOD("getValue:", "v24@0:8^v16", number_get),
+    METHOD("longLongValue", "q16@0:8", number_long), METHOD("unsignedLongLongValue", "Q16@0:8", number_long),
+    METHOD("longValue", "q16@0:8", number_long), METHOD("unsignedLongValue", "Q16@0:8", number_long),
+    METHOD("integerValue", "q16@0:8", number_long), METHOD("unsignedIntegerValue", "Q16@0:8", number_long),
+    METHOD("intValue", "i16@0:8", number_int), METHOD("unsignedIntValue", "I16@0:8", number_int),
+    METHOD("shortValue", "s16@0:8", number_int), METHOD("unsignedShortValue", "S16@0:8", number_int),
+    METHOD("charValue", "c16@0:8", number_int), METHOD("unsignedCharValue", "C16@0:8", number_int),
+    METHOD("boolValue", "B16@0:8", number_bool), METHOD("doubleValue", "d16@0:8", number_double),
+    METHOD("floatValue", "f16@0:8", number_float), METHOD("hash", "Q16@0:8", number_hash),
+    METHOD("isEqual:", "B24@0:8@16", number_equal), METHOD("compare:", "q24@0:8@16", number_compare)}};
+/* NSNumber's description is its own: a number prints as its decimal value. */
+static const struct compat_methods number_text_methods = {24, 1, {METHOD("description", "@16@0:8", number_description)}};
+
+extern struct compat_class compat_array_class __asm__("_OBJC_CLASS_$_NSConstantArray");
+extern struct compat_class compat_array_meta __asm__("_OBJC_METACLASS_$_NSConstantArray");
+extern struct compat_class compat_dict_class __asm__("_OBJC_CLASS_$_NSConstantDictionary");
+extern struct compat_class compat_dict_meta __asm__("_OBJC_METACLASS_$_NSConstantDictionary");
+extern struct compat_class compat_number_class __asm__("_OBJC_CLASS_$_NSConstantIntegerNumber");
+extern struct compat_class compat_number_meta __asm__("_OBJC_METACLASS_$_NSConstantIntegerNumber");
+extern struct compat_class compat_nsarray __asm__("_OBJC_CLASS_$_NSArray");
+extern struct compat_class compat_nsarray_meta __asm__("_OBJC_METACLASS_$_NSArray");
+extern struct compat_class compat_nsdict __asm__("_OBJC_CLASS_$_NSDictionary");
+extern struct compat_class compat_nsdict_meta __asm__("_OBJC_METACLASS_$_NSDictionary");
+extern struct compat_class compat_nsnumber __asm__("_OBJC_CLASS_$_NSNumber");
+extern struct compat_class compat_nsnumber_meta __asm__("_OBJC_METACLASS_$_NSNumber");
+extern struct compat_class compat_nsobject_meta __asm__("_OBJC_METACLASS_$_NSObject");
+
+#define CONSTANT_CLASS(id_, name, size, methods, super, supermeta)                                      \
+    static const struct compat_ro id_##_meta_ro = {1, 40, 40, 0, 0, name, 0, 0, 0, 0, 0};                     \
+    static const struct compat_ro id_##_ro = {0, 8, size, 0, 0, name, methods, 0, 0, 0, 0};                   \
+    struct compat_class compat_##id_##_class = {&compat_##id_##_meta, &super, 0, 0, (uintptr_t)&id_##_ro};     \
+    struct compat_class compat_##id_##_meta = {&compat_nsobject_meta, &supermeta, 0, 0, (uintptr_t)&id_##_meta_ro}
+
+CONSTANT_CLASS(array, "NSConstantArray", 24, &array_methods, compat_nsarray, compat_nsarray_meta);
+CONSTANT_CLASS(dict, "NSConstantDictionary", 40, &dict_methods, compat_nsdict, compat_nsdict_meta);
+CONSTANT_CLASS(number, "NSConstantIntegerNumber", 24, &number_methods, compat_nsnumber, compat_nsnumber_meta);
+
+/* CoreFoundation's own constants (the objects themselves, not pointers to them) and the framework strings. */
+uint8_t compat_cf_true[32] __asm__("___kCFBooleanTrue");
+uint8_t compat_cf_false[32] __asm__("___kCFBooleanFalse");
+uint8_t compat_array0[64] __asm__("___NSArray0__struct");
+uint8_t compat_dict0[64] __asm__("___NSDictionary0__struct");
+id compat_scene_background __asm__("_UISceneWillDeactivateNotification");
+id compat_scene_foreground __asm__("_UISceneWillEnterForegroundNotification");
+id compat_keychain __asm__("_kSecUseDataProtectionKeychain");
+id compat_radio_nr __asm__("_CTRadioAccessTechnologyNR");
+id compat_radio_nsa __asm__("_CTRadioAccessTechnologyNRNSA");
+extern const void *kCFBooleanTrue, *kCFBooleanFalse;
+
+__attribute__((constructor))
+static void compat_install_constants(void)
+{
+    objc_readClassPair((Class)&compat_array_class, 0);
+    objc_readClassPair((Class)&compat_dict_class, 0);
+    objc_readClassPair((Class)&compat_number_class, 0);
+    id empty_array = ((compat_send0)objc_msgSend)(objc_getClass("NSArray"), sel_registerName("array"));
+    id empty_dict = ((compat_send0)objc_msgSend)(objc_getClass("NSDictionary"), sel_registerName("dictionary"));
+    memcpy(compat_array0, empty_array, sizeof compat_array0);
+    memcpy(compat_dict0, empty_dict, sizeof compat_dict0);
+    memcpy(compat_cf_true, kCFBooleanTrue, sizeof compat_cf_true);
+    memcpy(compat_cf_false, kCFBooleanFalse, sizeof compat_cf_false);
+    compat_scene_background = make_string("UISceneWillDeactivateNotification");
+    compat_scene_foreground = make_string("UISceneWillEnterForegroundNotification");
+    compat_keychain = make_string("kSecUseDataProtectionKeychain");
+    compat_radio_nr = make_string("CTRadioAccessTechnologyNR");
+    compat_radio_nsa = make_string("CTRadioAccessTechnologyNRNSA");
 }
