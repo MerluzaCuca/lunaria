@@ -899,6 +899,41 @@ static uint16_t bitmap_half(float value)
   return (uint16_t)(rounded + (rest > 4096 || (rest == 4096 && (rounded & 1))));
 }
 
+static void bitmap_write_native(const struct rt_bitmap *bm, uint8_t *dst)
+{
+  const size_t width = bitmap_pixel_bytes(bm);
+  for (size_t i = 0; i < (size_t)bm->w * bm->h; ++i, dst += width) {
+    uint32_t color = bm->px[i];
+    unsigned a = bm->has_alpha ? color >> 24 : 255;
+    unsigned r = (color >> 16) & 255, g = (color >> 8) & 255, b = color & 255;
+    if (bm->config_index == 0) {
+      dst[0] = (uint8_t)a;
+      continue;
+    }
+    if (bm->config_index == 1) {
+      uint16_t packed = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+      dst[0] = (uint8_t)packed;
+      dst[1] = (uint8_t)(packed >> 8);
+    } else if (bm->config_index == 4) {
+      float alpha = bm->unpremultiplied ? 1.0f : (float)a / 255.0f;
+      uint16_t half[4] = { bitmap_half((float)r / 255.0f * alpha),
+                           bitmap_half((float)g / 255.0f * alpha),
+                           bitmap_half((float)b / 255.0f * alpha), bitmap_half((float)a / 255.0f)
+                         };
+      for (int c = 0; c < 4; ++c) {
+        dst[c*2] = (uint8_t)half[c];
+        dst[c*2+1] = (uint8_t)(half[c] >> 8);
+      }
+    } else {
+      const unsigned component_alpha = bm->unpremultiplied ? 255 : a;
+      dst[0] = (uint8_t)((r*component_alpha + 127) / 255);
+      dst[1] = (uint8_t)((g*component_alpha + 127) / 255);
+      dst[2] = (uint8_t)((b*component_alpha + 127) / 255);
+      dst[3] = (uint8_t)a;
+    }
+  }
+}
+
 static bool bm_copyPixelsToBuffer(struct dvm *vm, dvm_ref self,
                                   const union dvm_value *args, int nargs,
                                   union dvm_value *out)
@@ -929,36 +964,7 @@ static bool bm_copyPixelsToBuffer(struct dvm *vm, dvm_ref self,
     return false;
   }
   if (!bb_writable(vm, buffer)) return false;
-  uint8_t *dst = data + pos;
-  for (size_t i = 0; i < pixels; ++i, dst += width) {
-    uint32_t color = bm->px[i];
-    unsigned a = bm->has_alpha ? color >> 24 : 255;
-    unsigned r = (color >> 16) & 255, g = (color >> 8) & 255, b = color & 255;
-    if (bm->config_index == 0) {
-      dst[0] = (uint8_t)a;
-      continue;
-    }
-    if (bm->config_index == 1) {
-      uint16_t packed = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
-      dst[0] = (uint8_t)packed;
-      dst[1] = (uint8_t)(packed >> 8);
-    } else if (bm->config_index == 4) {
-      float alpha = (float)a / 255.0f;
-      uint16_t half[4] = { bitmap_half((float)r / 255.0f * alpha),
-                           bitmap_half((float)g / 255.0f * alpha),
-                           bitmap_half((float)b / 255.0f * alpha), bitmap_half(alpha)
-                         };
-      for (int c = 0; c < 4; ++c) {
-        dst[c*2] = (uint8_t)half[c];
-        dst[c*2+1] = (uint8_t)(half[c] >> 8);
-      }
-    } else {
-      dst[0] = (uint8_t)((r*a + 127) / 255);
-      dst[1] = (uint8_t)((g*a + 127) / 255);
-      dst[2] = (uint8_t)((b*a + 127) / 255);
-      dst[3] = (uint8_t)a;
-    }
-  }
+  bitmap_write_native(bm, data + pos);
   stream_set_field(vm, buffer, "pos", pos + (int32_t)(pixels * width));
   RETV();
 }
@@ -2570,32 +2576,26 @@ static bool shader_matrix(struct dvm *vm,dvm_ref self,const union dvm_value *arg
 static void shader_gradient_destroy(void *data) {
   vector_gradient_free(data);
 }
-static bool linear_gradient_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+/* Installs a gradient's stops and takes ownership of `g`.  The colours are
+ * either an int[] with optional positions, or the two ints c0 and c1. */
+static bool gradient_init(struct dvm *vm,dvm_ref self,struct vector_gradient *g,int type,int tile,
+                          bool array,bool wide,const union dvm_value *colors_in,dvm_ref positions_in)
 {
-  (void)nargs;
-  struct vector_gradient *g=calloc(1,sizeof *g);
-  if(!g) {
-    dvm__throw(vm,"java/lang/OutOfMemoryError","LinearGradient");
-    return false;
-  }
-  g->x0=ARG(0).f;
-  g->y0=ARG(1).f;
-  g->x1=ARG(2).f;
-  g->y1=ARG(3).f;
-  bool array=strstr(dvm__builtin_method()->sig,"[I")!=NULL;
-  uint32_t count=array ? dvm_array_length(vm,ARG(4).l) : 2;
-  dvm_ref mode=ARG(6).l;
-  if(!mode || count<2 || (array && ARG(5).l && dvm_array_length(vm,ARG(5).l)!=count)) {
+  const uint32_t count=array ? dvm_array_length(vm,colors_in[0].l) : 2;
+  if(count<2 || (array && positions_in && dvm_array_length(vm,positions_in)!=count)) {
     free(g);
-    dvm__throw(vm,!mode ? "java/lang/NullPointerException" : "java/lang/IllegalArgumentException","gradient colors, positions or tile mode");
+    dvm__throw(vm,"java/lang/IllegalArgumentException","gradient colors or positions");
     return false;
   }
-  g->tile=path_enum_ordinal(vm,mode);
-  const uint32_t *colors=array ? dvm_array_data(vm,ARG(4).l) : NULL;
-  const float *positions=array && ARG(5).l ? dvm_array_data(vm,ARG(5).l) : NULL;
+  g->type=type;
+  g->tile=tile;
+  const void *colors=array ? dvm_array_data(vm,colors_in[0].l) : NULL;
+  const float *positions=positions_in ? dvm_array_data(vm,positions_in) : NULL;
   for(uint32_t i=0; i<count; ++i) {
-    uint32_t color=array ? colors[i] : args[4+i].u;
-    float position=positions ? positions[i] : (float)i/(float)(count-1);
+    /* Two-colour forms hold a long in a slot of its own, so they are one wide each. */
+    const uint32_t color=wide ? color_long_to_argb(array ? ((const uint64_t *)colors)[i] : colors_in[i].j)
+                         : array ? ((const uint32_t *)colors)[i] : colors_in[i].u;
+    const float position=positions ? positions[i] : (float)i/(float)(count-1);
     if(!vector_gradient_stop(g,color,position)) {
       vector_gradient_free(g);
       dvm__throw(vm,"java/lang/IllegalArgumentException","gradient stop");
@@ -2606,6 +2606,64 @@ static bool linear_gradient_init(struct dvm *vm,dvm_ref self,const union dvm_val
   if(o->data_destroy) o->data_destroy(o->data);
   o->data=g;
   o->data_destroy=shader_gradient_destroy;
+  return true;
+}
+/* The gradient constructors share a shape: geometry floats, the colours, then
+ * (except for a sweep) positions and a tile mode.  `geometry` is how many floats. */
+static bool gradient_construct(struct dvm *vm,dvm_ref self,const union dvm_value *args,int geometry,int type)
+{
+  struct vector_gradient *g=calloc(1,sizeof *g);
+  if(!g) {
+    dvm__throw(vm,"java/lang/OutOfMemoryError","gradient");
+    return false;
+  }
+  const char *sig=dvm__builtin_method()->sig;
+  const bool array=strstr(sig,"[I")!=NULL || strstr(sig,"[J")!=NULL;
+  const bool wide=strstr(sig,"[J")!=NULL || strstr(sig,"JJ")!=NULL;
+  const bool sweep=type==2;
+  /* A long argument takes two slots in a call but one value here. */
+  dvm_ref mode=sweep ? 0 : args[geometry+2].l;
+  if(!sweep && !mode) {
+    free(g);
+    dvm__throw(vm,"java/lang/NullPointerException","tile mode");
+    return false;
+  }
+  if(type==0) {
+    g->x0=args[0].f;
+    g->y0=args[1].f;
+    g->x1=args[2].f;
+    g->y1=args[3].f;
+  } else {
+    g->cx=args[0].f;
+    g->cy=args[1].f;
+    if(type==1) {
+      g->radius=args[2].f;
+      if(!(g->radius>0)) {
+        free(g);
+        dvm__throw(vm,"java/lang/IllegalArgumentException","radius must be > 0");
+        return false;
+      }
+    }
+  }
+  return gradient_init(vm,self,g,type,mode ? path_enum_ordinal(vm,mode) : 0,array,wide,args+geometry,
+                       array ? args[geometry+1].l : 0);
+}
+static bool linear_gradient_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  (void)nargs;
+  if(!gradient_construct(vm,self,args,4,0)) return false;
+  RETV();
+}
+static bool radial_gradient_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  (void)nargs;
+  if(!gradient_construct(vm,self,args,3,1)) return false;
+  RETV();
+}
+static bool sweep_gradient_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  (void)nargs;
+  if(!gradient_construct(vm,self,args,2,2)) return false;
   RETV();
 }
 static bool bitmap_shader_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
@@ -2625,8 +2683,20 @@ static const struct rt_field rt_shader_fields[]= {{"localMatrix","[F"},F_END};
 static const struct rt_method rt_shader_methods[]= {
   M("setLocalMatrix","(Landroid/graphics/Matrix;)V",shader_matrix),M("getLocalMatrix","(Landroid/graphics/Matrix;)Z",shader_matrix),M_END
 };
+static const struct rt_method rt_radial_gradient[]= {
+  M("<init>","(FFF[I[FLandroid/graphics/Shader$TileMode;)V",radial_gradient_init),
+  M("<init>","(FFF[J[FLandroid/graphics/Shader$TileMode;)V",radial_gradient_init),
+  M("<init>","(FFFJJLandroid/graphics/Shader$TileMode;)V",radial_gradient_init),
+  M("<init>","(FFFIILandroid/graphics/Shader$TileMode;)V",radial_gradient_init),M_END
+};
+static const struct rt_method rt_sweep_gradient[]= {
+  M("<init>","(FF[I[F)V",sweep_gradient_init),M("<init>","(FFII)V",sweep_gradient_init),
+  M("<init>","(FF[J[F)V",sweep_gradient_init),M("<init>","(FFJJ)V",sweep_gradient_init),M_END
+};
 static const struct rt_method rt_linear_gradient[]= {
   M("<init>","(FFFF[I[FLandroid/graphics/Shader$TileMode;)V",linear_gradient_init),
+  M("<init>","(FFFF[J[FLandroid/graphics/Shader$TileMode;)V",linear_gradient_init),
+  M("<init>","(FFFFJJLandroid/graphics/Shader$TileMode;)V",linear_gradient_init),
   M("<init>","(FFFFIILandroid/graphics/Shader$TileMode;)V",linear_gradient_init),M_END
 };
 static const struct rt_field rt_bitmap_shader_fields[]= {
@@ -2658,7 +2728,9 @@ static bool canvas_shader_prepare(struct dvm *vm,dvm_ref paint,struct canvas_sha
   (dvm_get_field)(vm,paint,"shader","Landroid/graphics/Shader;",&shader);
   if(!shader.l) return true;
   struct dvm_object *o=dvm__obj(vm,shader.l);
-  if(object_is_a(vm,shader.l,"Landroid/graphics/LinearGradient;")) s->gradient=o ? o->data : NULL;
+  if(object_is_a(vm,shader.l,"Landroid/graphics/LinearGradient;") ||
+     object_is_a(vm,shader.l,"Landroid/graphics/RadialGradient;") ||
+     object_is_a(vm,shader.l,"Landroid/graphics/SweepGradient;")) s->gradient=o ? o->data : NULL;
   else if(object_is_a(vm,shader.l,"Landroid/graphics/BitmapShader;")) {
     union dvm_value bitmap= {0};
     (dvm_get_field)(vm,shader.l,"bitmap","Landroid/graphics/Bitmap;",&bitmap);
@@ -2854,20 +2926,34 @@ static inline uint32_t gradient_lut_sample(const struct canvas_shader *s,const u
 
 /* Coverage texels describe pixel areas, whose centres are at n + .5.
  * Fractional transforms need interpolation rather than snapping the mask. */
-static inline unsigned canvas_mask_sample(const unsigned char *mask,int width,int height,float u,float v)
+static inline unsigned canvas_mask_sample_row(const unsigned char *top, const unsigned char *bottom,
+                                              int width, float u, float fy)
 {
-  float x=u-.5f,y=v-.5f;
-  int ix=(int)floorf(x),iy=(int)floorf(y);
-  float fx=x-ix,fy=y-iy;
-  unsigned a=0,b=0,c=0,d=0;
-  if (ix>=0 && ix<width && iy>=0 && iy<height) a=mask[4*((size_t)iy*width+ix)+3];
+  const float x = u - .5f;
+  const int ix = (int)floorf(x);
+  const float fx = x - ix;
+  const bool left = ix >= 0 && ix < width, right = ix + 1 >= 0 && ix + 1 < width;
+  const unsigned a = top && left ? top[4 * (size_t)ix + 3] : 0;
   /* On a texel centre (integer translation at unit scale) the neighbours weigh nothing. */
   if (fx==0.0f && fy==0.0f) return a;
-  if (ix+1>=0 && ix+1<width && iy>=0 && iy<height) b=mask[4*((size_t)iy*width+ix+1)+3];
-  if (ix>=0 && ix<width && iy+1>=0 && iy+1<height) c=mask[4*((size_t)(iy+1)*width+ix)+3];
-  if (ix+1>=0 && ix+1<width && iy+1>=0 && iy+1<height) d=mask[4*((size_t)(iy+1)*width+ix+1)+3];
+  const unsigned b = top && right ? top[4 * (size_t)(ix + 1) + 3] : 0;
+  const unsigned c = bottom && left ? bottom[4 * (size_t)ix + 3] : 0;
+  const unsigned d = bottom && right ? bottom[4 * (size_t)(ix + 1) + 3] : 0;
   if (a==b && a==c && a==d) return a;
   return (unsigned)lroundf((a+(b-(float)a)*fx)*(1-fy)+(c+(d-(float)c)*fx)*fy);
+}
+
+static inline const unsigned char *canvas_mask_row(const unsigned char *mask, int width, int height, int y)
+{
+  return y >= 0 && y < height ? mask + 4 * (size_t)y * width : NULL;
+}
+
+static inline unsigned canvas_mask_sample(const unsigned char *mask,int width,int height,float u,float v)
+{
+  const float y = v - .5f;
+  const int iy = (int)floorf(y);
+  return canvas_mask_sample_row(canvas_mask_row(mask, width, height, iy),
+                               canvas_mask_row(mask, width, height, iy + 1), width, u, y - iy);
 }
 
 struct canvas_path_rows {
@@ -2904,23 +2990,30 @@ static void canvas_path_rows_draw(void *context, int begin, int end)
    * row's y-side is one value, and so is the mask row it reads. */
   const bool axis = inverse[1]==0.0f && inverse[3]==0.0f && inverse[6]==0.0f &&
                     inverse[7]==0.0f && inverse[8]==1.0f;
+  const bool interpolate = job->antialias && !device_coverage;
+  /* A rectangular clip bounds each row at the same two columns. */
+  int x_begin=limits[0],x_end=limits[2];
+  if(simple_clip) {
+    const float lo=ceilf(cb[0]-.5f),hi=ceilf(cb[2]-.5f);
+    if(lo>(float)x_begin) x_begin=lo>=(float)x_end ? x_end : (int)lo;
+    if(hi<(float)x_end) x_end=hi<=(float)x_begin ? x_begin : (int)hi;
+  }
   for(int y=begin; y<end; ++y) {
     if(simple_clip && !(y+.5f>=cb[1] && y+.5f<cb[3])) continue;
-    float row_ly=0,row_v=0;
-    const unsigned char *row_mask=NULL;
+    float row_ly=0, row_fraction=0;
+    const unsigned char *row_mask=NULL, *next_mask=NULL;
     if(axis) {
       const float row_y=y+.5f;
       row_ly=inverse[3]*0.0f+inverse[4]*row_y+inverse[5];
-      row_v=device_coverage ? row_y : row_ly*scale-bounds[1];
+      const float row_v=device_coverage ? row_y : row_ly*scale-bounds[1];
       if(!isfinite(row_v) || row_v<0 || row_v>=height) continue;
-      row_mask=mask+4*(size_t)(int)row_v*width;
-    }
-    /* A rectangular clip bounds the row once: pixels x with cb[0] <= x+.5 < cb[2]. */
-    int x_begin=limits[0],x_end=limits[2];
-    if(simple_clip) {
-      const float lo=ceilf(cb[0]-.5f),hi=ceilf(cb[2]-.5f);
-      if(lo>(float)x_begin) x_begin=lo>=(float)x_end ? x_end : (int)lo;
-      if(hi<(float)x_end) x_end=hi<=(float)x_begin ? x_begin : (int)hi;
+      if (interpolate) {
+        const float offset = row_v - .5f;
+        const int row = (int)floorf(offset);
+        row_mask = canvas_mask_row(mask, width, height, row);
+        next_mask = canvas_mask_row(mask, width, height, row + 1);
+        row_fraction = offset - row;
+      } else row_mask=mask+4*(size_t)(int)row_v*width;
     }
     for(int x=x_begin; x<x_end; ++x) {
       if(!simple_clip && !canvas_clip_contains(state,x+.5f,y+.5f)) continue;
@@ -2932,7 +3025,7 @@ static void canvas_path_rows_draw(void *context, int begin, int end)
         ly=row_ly;
         const float u=device_coverage ? column_x : lx*scale-bounds[0];
         if(!isfinite(u) || u<0 || u>=width) continue;
-        coverage=job->antialias && !device_coverage ? canvas_mask_sample(mask,width,height,u,row_v) : row_mask[4*(size_t)(int)u+3];
+        coverage=interpolate ? canvas_mask_sample_row(row_mask,next_mask,width,u,row_fraction) : row_mask[4*(size_t)(int)u+3];
       } else {
         mat_map(inverse,x+.5f,y+.5f,&lx,&ly);
         float u=x+.5f,v=y+.5f;
@@ -2941,7 +3034,7 @@ static void canvas_path_rows_draw(void *context, int begin, int end)
           v=ly*scale-bounds[1];
         }
         if(!isfinite(u) || !isfinite(v) || u<0 || v<0 || u>=width || v>=height) continue;
-        coverage=job->antialias && !device_coverage ? canvas_mask_sample(mask,width,height,u,v) : mask[4*((size_t)(int)v*width+(int)u)+3];
+        coverage=interpolate ? canvas_mask_sample(mask,width,height,u,v) : mask[4*((size_t)(int)v*width+(int)u)+3];
       }
       if(!coverage) continue;
       size_t index=(size_t)y*dst->w+x;
@@ -3552,24 +3645,6 @@ static void canvas_sample(const struct rt_bitmap *src, float x, float y,
   }
 }
 
-/* Source-over of one straight-alpha pixel at 8-bit paint alpha `pa`. */
-static inline uint32_t canvas_over_pixel(uint32_t s, uint32_t old, bool dst_alpha)
-{
-  unsigned sa = s >> 24;
-  if (sa == 0) return old;
-  if (sa == 255) return s;
-  unsigned da = dst_alpha ? old >> 24 : 255;
-  unsigned keep = da * (255 - sa);                 /* dst weight, scale 255*255 */
-  unsigned total = sa * 255 + keep;                /* alpha, scale 255*255 */
-  unsigned out_a = (total + 127) / 255;
-  uint32_t r = (uint32_t)((out_a > 255 ? 255 : out_a)) << 24;
-  for (int sh = 16; sh >= 0; sh -= 8) {
-    unsigned v = (((s >> sh) & 255) * sa * 255 + ((old >> sh) & 255) * keep + total / 2) / total;
-    r |= (v > 255 ? 255 : v) << sh;
-  }
-  return r;
-}
-
 /* Blend two opaque pixels, weight w/256 on b (0..255), two channels per
  * multiply: each 16-bit lane holds at most 255*256 + 128, so none carries. */
 static inline uint32_t blit_lerp(uint32_t a, uint32_t b, unsigned w)
@@ -3703,7 +3778,7 @@ static void canvas_blit_scaled(const struct rt_bitmap *src, struct rt_bitmap *ds
         unsigned sa = ((s >> 24) * paint_alpha + 127) / 255;
         s = (s & 0x00ffffffu) | sa << 24;
       }
-      row[x] = canvas_over_pixel(s, row[x], dst_alpha);
+      if (s >> 24) row[x] = canvas_src_over(s, row[x], !dst_alpha);
     }
   }
   if (vrow != stack_row) free(vrow);
@@ -4299,6 +4374,123 @@ static bool color_drawable_draw(struct dvm *vm,dvm_ref self,const union dvm_valu
   return canvas_fill_color(vm,ARG(0).l,rect,color.u,0,0,false,3,out);
 }
 
+static bool render_node_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  (dvm_set_field)(vm,self,"scaleX","F",(union dvm_value) {
+    .f=1
+  });
+  (dvm_set_field)(vm,self,"scaleY","F",(union dvm_value) {
+    .f=1
+  });
+  (dvm_set_field)(vm,self,"clipToBounds","Z",(union dvm_value) {
+    .i=1
+  });
+  (dvm_set_field)(vm,self,"alpha","F",(union dvm_value) {
+    .f=1
+  });
+  RETV();
+}
+
+/* android.graphics.Picture: a recording that is replayed with draw().  It is a
+ * RenderNode with no transform, so recording and replay are the node's own. */
+static const struct rt_field rt_picture_fields[]= {{"node","Landroid/graphics/RenderNode;"},F_END};
+static dvm_ref picture_node(struct dvm *vm,dvm_ref self)
+{
+  union dvm_value node= {0};
+  (dvm_get_field)(vm,self,"node","Landroid/graphics/RenderNode;",&node);
+  return node.l;
+}
+static bool picture_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  dvm_ref node=nargs ? picture_node(vm,args[0].l) : 0;
+  if(!node) {
+    union dvm_value ignored= {0};
+    node=dvm_new_object(vm,dvm_find_class(vm,"android/graphics/RenderNode"));
+    if(!node || !render_node_init(vm,node,NULL,0,&ignored)) return false;
+    (dvm_set_field)(vm,node,"clipToBounds","Z",(union dvm_value) {
+      0
+    });
+  }
+  (dvm_set_field)(vm,self,"node","Landroid/graphics/RenderNode;",(union dvm_value) {
+    .l=node
+  });
+  RETV();
+}
+static bool picture_call(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  const char *name=builtin_name();
+  dvm_ref node=picture_node(vm,self);
+  if(!node) {
+    dvm__throw(vm,"java/lang/IllegalStateException","Picture is not initialised");
+    return false;
+  }
+  if(dvm_streq(name,"getWidth")) RETI(rt_get_int(vm,node,"right"));
+  if(dvm_streq(name,"getHeight")) RETI(rt_get_int(vm,node,"bottom"));
+  if(dvm_streq(name,"requiresHardwareAcceleration")) RETI(0);
+  if(dvm_streq(name,"beginRecording")) {
+    rt_set_int(vm,node,"right",args[0].i);
+    rt_set_int(vm,node,"bottom",args[1].i);
+    return am_vcall(vm,node,"beginRecording","(II)Landroid/graphics/RecordingCanvas;",args,2,out);
+  }
+  if(dvm_streq(name,"endRecording")) return am_vcall(vm,node,"endRecording","()V",NULL,0,out);
+  if(!args[0].l) {
+    dvm__throw(vm,"java/lang/NullPointerException","canvas");
+    return false;
+  }
+  union dvm_value target= {.l=node};
+  return am_vcall(vm,args[0].l,"drawRenderNode","(Landroid/graphics/RenderNode;)V",&target,1,out);
+}
+static const struct rt_method rt_picture[]= {
+  M("<init>","()V",picture_init),M("<init>","(Landroid/graphics/Picture;)V",picture_init),
+  M("beginRecording","(II)Landroid/graphics/Canvas;",picture_call),M("endRecording","()V",picture_call),
+  M("getWidth","()I",picture_call),M("getHeight","()I",picture_call),
+  M("requiresHardwareAcceleration","()Z",picture_call),M("draw","(Landroid/graphics/Canvas;)V",picture_call),M_END
+};
+/* Canvas.drawPicture, with the optional destination rectangle the picture is fitted to. */
+static bool canvas_draw_picture(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  union dvm_value ignored= {0},saved= {0};
+  if(!args[0].l) {
+    dvm__throw(vm,"java/lang/NullPointerException","picture");
+    return false;
+  }
+  if(!am_vcall(vm,self,"save","()I",NULL,0,&saved)) return false;
+  bool good=true;
+  if(nargs>1 && args[1].l) {
+    float l,t,r,b;
+    const bool is_float=!strcmp(builtin_sig(),"(Landroid/graphics/Picture;Landroid/graphics/RectF;)V");
+    union dvm_value v[4]= {{0}};
+    union dvm_value iv= {0};
+    const char *names[4]= {"left","top","right","bottom"};
+    float *dst[4]= {&l,&t,&r,&b};
+    for(int i=0; i<4; ++i) {
+      if(is_float) {
+        (dvm_get_field)(vm,args[1].l,names[i],"F",&v[i]);
+        *dst[i]=v[i].f;
+      } else {
+        (dvm_get_field)(vm,args[1].l,names[i],"I",&iv);
+        *dst[i]=(float)iv.i;
+      }
+    }
+    const dvm_ref node=picture_node(vm,args[0].l);
+    const float w=node ? (float)rt_get_int(vm,node,"right") : 0.f,h=node ? (float)rt_get_int(vm,node,"bottom") : 0.f;
+    union dvm_value move[]= {{.f=l},{.f=t}},scale[]= {{.f=w>0 ? (r-l)/w : 1.f},{.f=h>0 ? (b-t)/h : 1.f}};
+    good=am_vcall(vm,self,"translate","(FF)V",move,2,&ignored) &&
+         am_vcall(vm,self,"scale","(FF)V",scale,2,&ignored);
+  }
+  if(good) good=picture_call(vm,args[0].l,&(union dvm_value) {
+    .l=self
+  },1,&ignored);
+  dvm_ref raised=vm->exception;
+  if(raised) dvm_clear_exception(vm);
+  const bool restored=am_vcall(vm,self,"restoreToCount","(I)V",&saved,1,&ignored);
+  if(raised) vm->exception=raised;
+  (void)out;
+  return good && restored;
+}
+
 static const struct rt_field rt_canvas_fields[] = {
   {"bitmap", "Landroid/graphics/Bitmap;"}, {"matrix", "Landroid/graphics/Matrix;"}, F_END
 };
@@ -4324,6 +4516,9 @@ static const struct rt_method rt_canvas[] = {
   M("drawRoundRect", "(Landroid/graphics/RectF;FFLandroid/graphics/Paint;)V", canvas_round_rect),
   M("drawRoundRect", "(FFFFFFLandroid/graphics/Paint;)V", canvas_round_rect),
   M("drawRenderNode", "(Landroid/graphics/RenderNode;)V", canvas_draw_render_node),
+  M("drawPicture","(Landroid/graphics/Picture;)V",canvas_draw_picture),
+  M("drawPicture","(Landroid/graphics/Picture;Landroid/graphics/Rect;)V",canvas_draw_picture),
+  M("drawPicture","(Landroid/graphics/Picture;Landroid/graphics/RectF;)V",canvas_draw_picture),
   M("drawText","(Ljava/lang/String;FFLandroid/graphics/Paint;)V",canvas_draw_text),
   M("drawText","(Ljava/lang/String;IIFFLandroid/graphics/Paint;)V",canvas_draw_text),
   M("drawText","(Ljava/lang/CharSequence;IIFFLandroid/graphics/Paint;)V",canvas_draw_text),
@@ -4606,24 +4801,6 @@ static const struct rt_field rt_render_node_fields[]= {
   {"outline","Landroid/graphics/Outline;"},{"clipToOutline","Z"},
   {"hasOverlappingRendering","Z"},{"usesCompositingLayer","Z"},F_END
 };
-static bool render_node_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
-{
-  (void)args;
-  (void)nargs;
-  (dvm_set_field)(vm,self,"scaleX","F",(union dvm_value) {
-    .f=1
-  });
-  (dvm_set_field)(vm,self,"scaleY","F",(union dvm_value) {
-    .f=1
-  });
-  (dvm_set_field)(vm,self,"clipToBounds","Z",(union dvm_value) {
-    .i=1
-  });
-  (dvm_set_field)(vm,self,"alpha","F",(union dvm_value) {
-    .f=1
-  });
-  RETV();
-}
 static float render_node_float(struct dvm *vm,dvm_ref self,const char *field)
 {
   union dvm_value value= {0};
@@ -5135,6 +5312,7 @@ static const struct rt_method rt_render_node[]= {
   M("hasDisplayList","()Z",render_node_record),
   M("discardDisplayList","()V",render_node_record),M_END
 };
+
 
 
 /* View.draw's background, content, children and foreground are distinct

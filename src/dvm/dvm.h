@@ -268,12 +268,15 @@ dvm_ref dvm_wrap_external(struct dvm *vm, const char *class_name, uint32_t host_
 uint32_t dvm_external_handle(struct dvm *vm, dvm_ref ref);
 /* The dvm object a JNI handle refers to (see dvm_jni.c's wrapper table). */
 dvm_ref dvm_host_wrapper_ref(uint32_t host);
-/* android/bitmap.h (libjnigraphics) backend, implemented next to the Bitmap
- * class.  Return 0 on success, -2 when `host` is not a live Bitmap
- * (ANDROIDBITMAP_RESULT_BAD_PARAMETER) and -1 when allocation failed. */
+/* android/bitmap.h (libjnigraphics) backend, called with the VM lock held. */
+enum {
+  DVM_BITMAP_BAD_PARAMETER = -1,
+  DVM_BITMAP_JNI_EXCEPTION = -2,
+  DVM_BITMAP_ALLOCATION_FAILED = -3
+};
 int dvm_android_bitmap_info(uint32_t host, uint32_t *w, uint32_t *h,
                             uint32_t *stride, int32_t *fmt, uint32_t *flags);
-int dvm_android_bitmap_lock(uint32_t host, uint8_t **out, uint32_t *bytes_out);
+int dvm_android_bitmap_lock(uint32_t host, uint8_t *bytes, uint32_t n);
 int dvm_android_bitmap_unlock(uint32_t host, const uint8_t *bytes, uint32_t n);
 
 /* --- fields (for the JNI bridge) ---------------------------------------- */
@@ -487,6 +490,8 @@ void dvm_binder_set_pump(void (*pump)(void),void (*wait)(unsigned ms));
 void dvm_binder_set_provider_server(int (*serve)(struct dvm *,uint32_t,uint32_t,const uint8_t *,size_t));
 int dvm_binder_request(struct dvm *,const char *package,const char *magic,const void *body,size_t body_size,
                        int32_t *status,uint8_t **payload,size_t *payload_size);
+int dvm_binder_request_fd(struct dvm *,const char *package,const char *magic,const void *body,size_t body_size,
+                          int32_t *status,uint8_t **payload,size_t *payload_size,int *fd);
 int dvm_binder_receive(struct dvm *,const char *name,const void *bytes,size_t size);
 int dvm_binder_receive_fds(struct dvm *,const char *,const void *,size_t,const int *,size_t);
 /* Dispatch transactions/provider calls and synchronous replies off the main
@@ -500,7 +505,7 @@ void dvm_activity_foreground(struct dvm *,bool);
 void dvm_activity_pause(struct dvm *);
 void dvm_activity_back(struct dvm *);
 int dvm_activity_accept(struct dvm *,uint32_t intent,uint32_t uid,
-                         uint32_t sender,uint32_t token);
+                         uint32_t sender,uint32_t token,const char *caller_class);
 void dvm_activity_result(struct dvm *,uint32_t caller,int32_t request,
                           int32_t code,uint32_t data);
 int dvm_binder_remote_activity(struct dvm *,const char *package,uint32_t intent,
@@ -878,6 +883,10 @@ struct dvm_jni_method_metadata {
 };
 bool dvm_jni_describe_method(JNIEnv *env, jmethodID method,
                               struct dvm_jni_method_metadata *out);
+/* android.graphics.Path geometry for native code that reads Path.mNativePath
+ * (see luna_path_skia_export).  False when `path` is not a Path. */
+bool dvm_jni_path_snapshot(JNIEnv *env, jobject path, float **points, size_t *npoints,
+                           unsigned char **verbs, size_t *nverbs);
 /* Returns false when no DVM is available and the host must handle the monitor. */
 bool dvm_jni_monitor(JNIEnv *env, jobject object, bool enter, jint *result);
 /* Invoke an ART quick bridge using VM references, not JNI handles. */

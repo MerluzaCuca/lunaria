@@ -100,6 +100,7 @@ const char *luna_apk_profile_current(void);
 int luna_apk_profile_list(char (*names)[65], int max);
 int luna_apk_profile_new_name(char *out, size_t cap);
 int luna_apk_restart(const char *profile);
+int luna_apk_restart_device(const char *name);
 /* Starts over with no APK, showing the launcher screen. */
 int luna_apk_restart_launcher(void);
 /* Optional Google packages and their account settings share the current
@@ -463,6 +464,8 @@ void luna_overlay_free_glyph(struct luna_text_bitmap *bitmap);
 /* At each UTF-16 boundary: bit 0 line opportunity, bit 1 grapheme boundary,
  * bit 2 mandatory line break. Caller supplies length+1 bytes. */
 bool luna_overlay_text_breaks(const uint16_t *text,size_t length,const char *locale,unsigned char *breaks);
+bool luna_overlay_text_breaks_config(const uint16_t *text, size_t length, const char *locale,
+                                    int style, int word_style, unsigned char *breaks);
 float luna_overlay_text_width(const char *text, float px, bool bold);
 float luna_overlay_line_height(float px);
 struct luna_overlay_font_metrics {

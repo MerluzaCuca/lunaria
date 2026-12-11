@@ -2507,6 +2507,94 @@ bool luna_overlay_text_breaks(const uint16_t *text,size_t length,const char *loc
   return luna_uc_breaks_utf16(text,length,breaks);
 }
 
+/* ICU supplies locale-tailored line boundaries when the host provides it.
+ * The built-in Unicode tables still supply grapheme and mandatory breaks. */
+struct UBreakIterator;
+struct text_icu_break_api {
+  struct UBreakIterator *(*open)(int, const char *, const uint16_t *, int32_t, int32_t *);
+  void (*close)(struct UBreakIterator *);
+  int32_t (*next)(struct UBreakIterator *);
+};
+static struct text_icu_break_api text_icu_break;
+static pthread_once_t text_icu_break_once = PTHREAD_ONCE_INIT;
+
+static bool text_icu_break_bind(void *library, int version)
+{
+  char suffix[12] = "";
+  if (version) snprintf(suffix, sizeof suffix, "_%d", version);
+  char name[48];
+#define TEXT_ICU_BREAK_BIND(member) do { \
+  snprintf(name, sizeof name, "ubrk_" #member "%s", suffix); \
+  void *symbol = luna_os_library_symbol(library, name); \
+  if (!symbol) return false; \
+  _Static_assert(sizeof text_icu_break.member == sizeof symbol, "host function pointer size"); \
+  memcpy(&text_icu_break.member, &symbol, sizeof symbol); \
+} while (0)
+  TEXT_ICU_BREAK_BIND(close);
+  TEXT_ICU_BREAK_BIND(next);
+  TEXT_ICU_BREAK_BIND(open);
+#undef TEXT_ICU_BREAK_BIND
+  return true;
+}
+
+static void text_icu_break_load(void)
+{
+#if defined(__APPLE__)
+  const char *base = "/usr/lib/libicucore.A.dylib";
+#elif defined(_WIN32)
+  const char *base = "icu.dll";
+#else
+  const char *base = "libicuuc.so";
+#endif
+  void *library = luna_os_library_open_local(base);
+  if (library) {
+    if (text_icu_break_bind(library, 0)) return;
+    for (int version = 100; version >= 72; --version)
+      if (text_icu_break_bind(library, version)) return;
+    luna_os_library_close(library);
+  }
+#if !defined(__APPLE__) && !defined(_WIN32)
+  for (int version = 100; version >= 72; --version) {
+    char name[32];
+    snprintf(name, sizeof name, "libicuuc.so.%d", version);
+    library = luna_os_library_open_local(name);
+    if (!library) continue;
+    if (text_icu_break_bind(library, version)) return;
+    luna_os_library_close(library);
+  }
+#endif
+}
+
+bool luna_overlay_text_breaks_config(const uint16_t *text, size_t length, const char *locale,
+                                    int style, int word_style, unsigned char *breaks)
+{
+  if (!luna_uc_breaks_utf16(text, length, breaks)) return false;
+  if ((!style && !word_style) || !length || length > INT32_MAX) return true;
+  pthread_once(&text_icu_break_once, text_icu_break_load);
+  if (!text_icu_break.open) return true;
+
+  static const char *const styles[] = { "", "lb=loose", "lb=normal", "lb=strict" };
+  const char *line = (unsigned)style < sizeof styles / sizeof *styles ? styles[style] : "";
+  const char *word = word_style == 1 ? "lw=phrase" : "";
+  if (!*line && !*word) return true;
+  char tailored_locale[80];
+  snprintf(tailored_locale, sizeof tailored_locale, "%s@%s%s%s",
+           locale && *locale ? locale : "root", line, *line && *word ? ";" : "", word);
+  int32_t status = 0;
+  enum { UBRK_LINE = 2 };
+  struct UBreakIterator *iterator = text_icu_break.open(UBRK_LINE, tailored_locale, text, (int32_t)length, &status);
+  if (status > 0 || !iterator) {
+    if (iterator) text_icu_break.close(iterator);
+    return true;
+  }
+  for (size_t i = 1; i < length; ++i)
+    if (!(breaks[i] & 4)) breaks[i] &= (unsigned char)~1u;
+  for (int32_t i; (i = text_icu_break.next(iterator)) >= 0;)
+    if ((size_t)i <= length && (breaks[i] & 2)) breaks[i] |= 1;
+  text_icu_break.close(iterator);
+  return true;
+}
+
 /* Check the SFNT directory and every table range before handing data to stb.
  * Font parsing follows the same trusted-font model as the platform fonts. */
 uint32_t luna_overlay_font_load(const void *data,size_t size,int index)
@@ -2718,7 +2806,7 @@ bool luna_overlay_get_font_metrics(float px,bool bold,struct luna_overlay_font_m
  * ======================================================================== */
 
 /* The right-click menu is a short main list; each group opens one panel beside it. */
-enum { SUB_NONE, SUB_INPUT, SUB_DISPLAY, SUB_GRAPHICS, SUB_SOUND, SUB_LOCALE, SUB_WEBVIEW, SUB_PROFILE, SUB_GOOGLE, SUB_ENGINES, SUB_COUNT };
+enum { SUB_NONE, SUB_INPUT, SUB_DISPLAY, SUB_GRAPHICS, SUB_SOUND, SUB_LOCALE, SUB_WEBVIEW, SUB_PROFILE, SUB_GOOGLE, SUB_ENGINES, SUB_DEVICE, SUB_COUNT };
 
 #define MENU_W 248
 #define ROW_H 24
@@ -3034,6 +3122,8 @@ static int menu_main_rows(struct menu_buf *b, int parent_y[SUB_COUNT])
   y += menu_item(b, "settings", "Settings...", false, NULL);
   y += menu_sep(b);
   if (getenv("ANDROID_PACKAGE_NAME")) {
+    parent_y[SUB_DEVICE] = y;
+    y += menu_item(b, "sub-device", "Device profile", false, lunaria_device()->key);
     parent_y[SUB_GOOGLE] = y;
     y += menu_item(b, "sub-google", "Google services", false, arrow);
     parent_y[SUB_PROFILE] = y;
@@ -3232,6 +3322,15 @@ static int menu_sub_rows(struct menu_buf *b)
     y += menu_sep(b);
     y += menu_item(b, NULL, busy ? "Google services window is open" : "Uses this app's data folder", false, NULL);
     y += menu_item(b, NULL, "Restart app to apply changes", false, NULL);
+  } else if (g_menu_sub == SUB_DEVICE) {
+    const char *cur = lunaria_device()->key;
+    y += menu_header(b, "DEVICE PROFILE");
+    for (const struct lunaria_device *const *dev = lunaria_device_list(); *dev; ++dev) {
+      snprintf(id, sizeof id, "device-id-%s", (*dev)->key);
+      y += menu_item(b, id, (*dev)->model, !strcmp((*dev)->key, cur), (*dev)->key);
+    }
+    y += menu_sep(b);
+    y += menu_item(b, NULL, "Switching restarts the app", false, NULL);
   } else if (g_menu_sub == SUB_PROFILE) {
     char names[PROFILE_MAX][65];
     const int n = luna_apk_profile_list(names, PROFILE_MAX);
@@ -3839,7 +3938,7 @@ static void menu_clicked(const char *id)
     } groups[] = {
       { "input", SUB_INPUT }, { "display", SUB_DISPLAY }, { "graphics", SUB_GRAPHICS },
       { "sound", SUB_SOUND }, { "locale", SUB_LOCALE }, { "webview", SUB_WEBVIEW },
-      { "profile", SUB_PROFILE },
+      { "profile", SUB_PROFILE }, { "device", SUB_DEVICE },
       { "google", SUB_GOOGLE }, { "engines", SUB_ENGINES },
     };
     int sub = SUB_NONE;
@@ -3966,6 +4065,16 @@ static void menu_clicked(const char *id)
      * value to keep is the one the window is on its way to. */
     menu_conf_set("LUNARIA_FULLSCREEN", arm_exec_is_fullscreen() ? "0" : "1");
     arm_exec_toggle_fullscreen();
+  } else if (!strncmp(id, "device-id-", 10)) {
+    if (strcmp(id + 10, lunaria_device()->key)) {
+      char device[64];
+      snprintf(device, sizeof device, "%s", id + 10);
+      pthread_mutex_unlock(&g_menu_lock);
+      luna_apk_restart_device(device);
+      pthread_mutex_lock(&g_menu_lock);
+      menu_notice_locked("Cannot switch device profile");
+    }
+    keep_open = true;
   } else if (luna_streq(id, "restart") || luna_streq(id, "profile-new") ||
              !strncmp(id, "profile-id-", 11)) {
     /* Starting over is this command line again under the chosen profile.
