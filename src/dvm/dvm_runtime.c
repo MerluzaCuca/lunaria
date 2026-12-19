@@ -5215,7 +5215,7 @@ static bool loader_resource_archive(struct dvm *vm, dvm_ref loader, const char *
   union dvm_value parent = {0};
   (void)(dvm_get_field)(vm, loader, "parent", "Ljava/lang/ClassLoader;", &parent);
   size_t length = 0;
-  unsigned char *own = arm_exec_asset_read(name, &length);   /* a parent chain that ends at the app */
+  unsigned char *own = arm_exec_class_resource_read(name, &length);   /* a parent chain that ends at the app */
   if (own) {
     free(own);
     return false;
@@ -5254,7 +5254,7 @@ static bool cl_getResourceAsStream(struct dvm *vm, dvm_ref self,
   /* Strip a leading slash — ClassLoader names are relative to the classpath. */
   if (name[0] == '/') ++name;
   size_t len = 0;
-  unsigned char *data = arm_exec_asset_read(name, &len);
+  unsigned char *data = arm_exec_class_resource_read(name, &len);
   if (!data) RETL(0);
   dvm_ref bytes = dvm_new_array(vm, 'B', "B", (uint32_t)len);
   struct dvm_object *ao = bytes ? dvm__obj(vm, bytes) : NULL;
@@ -5353,7 +5353,7 @@ static bool cl_class_getResourceAsStream(struct dvm *vm, dvm_ref self,
 static dvm_ref classpath_resource_url(struct dvm *vm, const char *path)
 {
   size_t len = 0;
-  unsigned char *data = arm_exec_asset_read(path, &len);
+  unsigned char *data = arm_exec_class_resource_read(path, &len);
   if (!data) return 0;
   free(data);
 
@@ -55684,8 +55684,28 @@ static bool abstract_list_sublist(struct dvm *vm,dvm_ref self,const union dvm_va
   if(!good) return false;
   RETL(copy);
 }
+/* java.util.AbstractList.add(E): appends through the subclass's own add(int, E).
+ * Letting it fall through to the List builtin would write into a VM-side list
+ * the guest subclass never reads, so an item added to a managed collection
+ * would vanish. */
+static bool abstract_list_add_append(struct dvm *vm, dvm_ref self,
+                                     const union dvm_value *args, int nargs,
+                                     union dvm_value *out)
+{
+  (void)nargs;
+  (void)out;
+  union dvm_value size = { 0 };
+  if (!list_virtual(vm, self, "size", "()I", NULL, 0, &size)) return false;
+  union dvm_value a[2] = { { .i = size.i }, { .l = ARG(0).l } };
+  union dvm_value ignored = { 0 };
+  if (!list_virtual(vm, self, "add", "(ILjava/lang/Object;)V", a, 2, &ignored))
+    return false;
+  RETI(1);
+}
+
 static const struct rt_method rt_abstract_list_iterator_methods[] = {
   M("<init>", "()V", empty_void),
+  M("add", "(Ljava/lang/Object;)Z", abstract_list_add_append),
   M("listIterator", "()Ljava/util/ListIterator;", list_listIterator),
   M("listIterator", "(I)Ljava/util/ListIterator;", list_listIterator),
   M("subList", "(II)Ljava/util/List;", abstract_list_sublist), M_END,
@@ -60184,52 +60204,79 @@ static bool pm_getProviderInfo(struct dvm *vm, dvm_ref self,
                              args, nargs));
 }
 
-static bool pm_install_source_target(struct dvm *vm, dvm_ref package, const char *not_found)
+/* PackageInstaller records the calling application and the base APK together.
+ * A host launch with the same package name must not inherit this installation. */
+static dvm_ref pm_installer(struct dvm *vm, const struct lunaria_android_package *record)
 {
-  if (!package) {
+  const char *root = getenv("LUNARIA_DATA_ROOT");
+  if (!root || !*root || !record->name || strchr(record->name, '/')) return 0;
+  char path[PATH_MAX], mapped[PATH_MAX], installer[256], base[256];
+  if ((size_t)snprintf(path, sizeof path, "%s/system/packages/%s/.install-source",
+                       root, record->name) >= sizeof path) return 0;
+  FILE *f = luna_file_fopen(path, "rb");
+  if (!f) return 0;
+  bool ok = fgets(installer, sizeof installer, f) && fgets(base, sizeof base, f);
+  fclose(f);
+  if (!ok) return 0;
+  installer[strcspn(installer, "\r\n")] = 0;
+  base[strcspn(base, "\r\n")] = 0;
+  if (!*installer || !*base || *base == '.' || strchr(base, '/') || strchr(base, '\\')) return 0;
+  if ((size_t)snprintf(path, sizeof path, "%s/system/packages/%s/%s",
+                       root, record->name, base) >= sizeof path) return 0;
+  const char *running = getenv("ANDROID_PACKAGE_NAME");
+  const char *active = running && !strcmp(running, record->name) ? getenv("ANDROID_APK_FILE") :
+      arm_exec_map_guest_path(record->source_dir, mapped, sizeof mapped);
+  struct stat installed, current;
+  if (!active || luna_file_stat_follow(path, &installed) || luna_file_stat_follow(active, &current) ||
+      !installed.st_ino || installed.st_dev != current.st_dev || installed.st_ino != current.st_ino)
+    return 0;
+  return dvm_new_string(vm, installer);
+}
+
+static const struct rt_field rt_install_source_fields[] = {
+  { "installer", "Ljava/lang/String;" }, F_END
+};
+
+static bool pm_install_source(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                              int nargs, union dvm_value *out)
+{
+  (void)self; (void)nargs;
+  if (!ARG(0).l) {
     dvm__throw(vm, "java/lang/NullPointerException", "packageName");
     return false;
   }
-  const char *name = dvm_string_utf8(vm, package);
+  bool legacy = builtin_is("getInstallerPackageName");
+  const char *name = dvm_string_utf8(vm, ARG(0).l);
   struct lunaria_android_package record;
-  if (lunaria_android_package_find(name, &record) && lunaria_android_package_visible(&record))
-    return true;
-  dvm__throw(vm, not_found, "%s", name ? name : "");
-  return false;
-}
-
-static bool pm_getInstallerPackageName(struct dvm *vm, dvm_ref self,
-                                       const union dvm_value *args, int nargs,
-                                       union dvm_value *out)
-{
-  (void)self;
-  (void)nargs;
-  if (!pm_install_source_target(vm, ARG(0).l, "java/lang/IllegalArgumentException")) return false;
-  RETL(0);
-}
-
-/* Host-installed packages have no Android installer of record. The ledger
- * can resolve the package even when no installation source is available. */
-static bool pm_getInstallSourceInfo(struct dvm *vm, dvm_ref self,
-                                    const union dvm_value *args, int nargs,
-                                    union dvm_value *out)
-{
-  (void)self;
-  (void)nargs;
-  if (!pm_install_source_target(vm, ARG(0).l, "android/content/pm/PackageManager$NameNotFoundException"))
+  if (!lunaria_android_package_find(name, &record) || !lunaria_android_package_visible(&record)) {
+    dvm__throw(vm, legacy ? "java/lang/IllegalArgumentException" :
+               "android/content/pm/PackageManager$NameNotFoundException", "%s", name ? name : "");
     return false;
-  struct dvm_class *c =
-    dvm__class_by_desc(vm, "Landroid/content/pm/InstallSourceInfo;");
-  RETL(c ? dvm_new_object(vm, c) : 0);
+  }
+  if (legacy) RETL(pm_installer(vm, &record));
+  dvm_ref info = dvm_new_object(vm, dvm_find_class(vm, "android/content/pm/InstallSourceInfo"));
+  if (!info) return false;
+  dvm_pin(vm, info);
+  union dvm_value value = {.l = pm_installer(vm, &record)};
+  bool ok = (dvm_set_field)(vm, info, "installer", "Ljava/lang/String;", value);
+  dvm_unpin(vm, info);
+  if (!ok) return false;
+  RETL(info);
+}
+
+static bool isi_installer_name(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                               int nargs, union dvm_value *out)
+{
+  (void)args; (void)nargs;
+  return (dvm_get_field)(vm, self, "installer", "Ljava/lang/String;", out);
 }
 
 static const struct rt_method rt_install_source_info[] = {
-  M("getInstallingPackageName", "()Ljava/lang/String;", ret_null),
-  M("getInitiatingPackageName", "()Ljava/lang/String;", ret_null),
+  M("getInstallingPackageName", "()Ljava/lang/String;", isi_installer_name),
+  M("getInitiatingPackageName", "()Ljava/lang/String;", isi_installer_name),
   M("getOriginatingPackageName", "()Ljava/lang/String;", ret_null),
   M("getUpdateOwnerPackageName", "()Ljava/lang/String;", ret_null),
-  M("getInitiatingPackageSigningInfo",
-  "()Landroid/content/pm/SigningInfo;", ret_null),
+  M("getInitiatingPackageSigningInfo", "()Landroid/content/pm/SigningInfo;", ret_null),
   M_END,
 };
 
@@ -61277,10 +61324,10 @@ static const struct rt_method rt_package_manager[] = {
   "(Ljava/lang/String;I)Landroid/content/pm/ProviderInfo;",
   pm_resolveProvider),
   M("getInstallerPackageName", "(Ljava/lang/String;)Ljava/lang/String;",
-  pm_getInstallerPackageName),
+  pm_install_source),
   M("getInstallSourceInfo",
   "(Ljava/lang/String;)Landroid/content/pm/InstallSourceInfo;",
-  pm_getInstallSourceInfo),
+  pm_install_source),
   M("getComponentEnabledSetting", "(Landroid/content/ComponentName;)I",
   pm_getComponentEnabledSetting),
   M("setComponentEnabledSetting", "(Landroid/content/ComponentName;II)V",
@@ -62797,6 +62844,33 @@ static const char *webview_chrome_binary(void)
 #endif
   for (int i = 0; candidates[i]; ++i)
     if (luna_file_access(candidates[i], X_OK) == 0) return candidates[i];
+#if !defined(__APPLE__)
+  /* Distributions also install the launcher on PATH, not only at the
+   * Debian/Fedora locations above (NixOS, for one). */
+  static const char *names[] = {
+    "chromium", "chromium-browser", "google-chrome",
+    "google-chrome-stable", NULL,
+  };
+  static char found[DVM_PATH_MAX];
+  const char *path = getenv("PATH");
+  for (const char *dir = path; dir && *dir; ) {
+    const char *end = strchr(dir, ':');
+    const size_t dlen = end ? (size_t)(end - dir) : strlen(dir);
+    if (dlen) {
+      for (int i = 0; names[i]; ++i) {
+        const int length = snprintf(found, sizeof found, "%.*s/%s",
+                                    (int)dlen, dir, names[i]);
+        struct stat st;
+        if (length <= 0 || (size_t)length >= sizeof found) continue;
+        if (luna_file_access(found, X_OK) == 0 &&
+            luna_file_stat_follow(found, &st) == 0 && S_ISREG(st.st_mode))
+          return found;
+      }
+    }
+    if (!end) break;
+    dir = end + 1;
+  }
+#endif
   return NULL;
 }
 
@@ -63634,28 +63708,24 @@ static int webview_error_code(const char *error)
 }
 
 static void webview_host_capture_image(struct webview_host_view *slot,
-                                       const char *message)
+                                       char *message)
 {
-  size_t length = 0;
-  unsigned char *png = lunaria_cdp_json_image(message, &length);
-  if (!png || length < 8) {
-    free(png);
-    return;
-  }
+  const double scale = lunaria_cdp_screencast_page_scale(message);
+  size_t length = lunaria_cdp_decode_image(message);
+  if (length < 8) return;
   char temp[sizeof slot->image + 5];
   snprintf(temp, sizeof temp, "%s.tmp", slot->image);
   FILE *file = luna_file_fopen(temp, "wb");
   if (file) {
-    const bool written = fwrite(png, 1, length, file) == length;
+    const bool written = fwrite(message, 1, length, file) == length;
     if (fclose(file) == 0 && written && luna_file_rename(temp, slot->image) == 0) {
       const double zoom = slot->sent_zoom > 0.0f ? slot->sent_zoom : 1.0;
-      slot->image_input_scale = zoom * lunaria_cdp_screencast_page_scale(message);
+      slot->image_input_scale = zoom * scale;
       if (!slot->image_ready) ui_invalidate();
       slot->image_ready = true;
       luna_overlay_image_changed(slot->image);
     }
   }
-  free(png);
 }
 
 static void webview_send_text(struct lunaria_cdp_page *page,
@@ -63972,16 +64042,17 @@ static void webview_host_tick(struct dvm *vm)
         free(error);
       } else if (strstr(message, "\"method\":\"Page.screencastFrame\"") &&
                  strstr(message, slot->page.session_id)) {
-        webview_host_capture_image(slot, message);
+        char ack[48] = "";
         /* the frame's own number (params.sessionId), then the next one */
         for (const char *p = strstr(message, "\"sessionId\":"); p;
              p = strstr(p + 12, "\"sessionId\":")) {
           if (p[12] < '0' || p[12] > '9') continue;
-          char ack[48];
           snprintf(ack, sizeof ack, "{\"sessionId\":%ld}", strtol(p + 12, NULL, 10));
-          (void)lunaria_cdp_page_command(&slot->page, "Page.screencastFrameAck", ack, NULL);
           break;
         }
+        webview_host_capture_image(slot, message);
+        if (*ack)
+          (void)lunaria_cdp_page_command(&slot->page, "Page.screencastFrameAck", ack, NULL);
       } else if (eval_hit >= 0) {
         /* A ValueCallback's answer: the value's JSON ("null" when it
          * threw or was undefined). */
@@ -82206,19 +82277,24 @@ static bool pending_intent_cancel(struct dvm *vm,dvm_ref self,const union dvm_va
   pending_cancel_token(vm,pending_field(vm,self,"token","Landroid/app/PendingIntent;"));
   RETV();
 }
+static dvm_ref pending_identity(struct dvm *vm,dvm_ref wrapper)
+{
+  dvm_ref token=pending_field(vm,wrapper,"token","Landroid/app/PendingIntent;");
+  dvm_ref proxy=token ? pending_field(vm,token,"remote","Landroid/os/IBinder;") : 0;
+  return proxy ? proxy : token;
+}
 static bool pending_intent_equals(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)nargs;
   struct dvm_class *other=dvm_object_class(vm,args[0].l);
   if(!other || !dvm__class_assignable(vm,other,dvm_find_class(vm,"android/app/PendingIntent"))) RETI(0);
-  RETI(pending_field(vm,self,"token","Landroid/app/PendingIntent;")==
-       pending_field(vm,args[0].l,"token","Landroid/app/PendingIntent;"));
+  RETI(pending_identity(vm,self)==pending_identity(vm,args[0].l));
 }
 static bool pending_intent_hash(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)args;
   (void)nargs;
-  RETI((int32_t)pending_field(vm,self,"token","Landroid/app/PendingIntent;"));
+  RETI((int32_t)pending_identity(vm,self));
 }
 /* What a PendingIntent does when it is sent. */
 enum { PI_BROADCAST, PI_SERVICE, PI_ACTIVITY, PI_FOREGROUND_SERVICE };
@@ -82317,6 +82393,7 @@ static bool pending_intent_activity(struct dvm *vm,dvm_ref self,const union dvm_
   return pending_intent_make(vm,args,PI_ACTIVITY,out);
 }
 static const struct rt_field rt_pending_intent_fields[]= {
+  {"sender","Landroid/os/IBinder;"},{"remote","Landroid/os/IBinder;"},
   {"context","Landroid/content/Context;"},
   {"token","Landroid/app/PendingIntent;"},{"next","Landroid/app/PendingIntent;"},
   {"intent","Landroid/content/Intent;"},{"creator","Ljava/lang/String;"},
@@ -82339,10 +82416,21 @@ static const struct rt_method rt_pending_intent[]= {
   M("send","()V",pending_intent_send),
   M("equals","(Ljava/lang/Object;)Z",pending_intent_equals),M("hashCode","()I",pending_intent_hash),M_END
 };
-/* PendingIntent as a Parcelable.  A real one is a token the system holds; here
- * the description itself travels (what it does, request code, flags, creator
- * and the Intent), and the process that reads it makes the same PendingIntent
- * in its own table.  Sending it there does what sending it at home would. */
+/* The issuer owns the Activity token. A remote holder can request delivery
+ * but cannot choose the target or claim the issuer's uid in a Parcel. */
+enum { PI_SEND_ACTIVITY = 0x504941 };
+static dvm_ref pending_activity_sender(struct dvm *vm,dvm_ref token)
+{
+  dvm_ref sender=pending_field(vm,token,"remote","Landroid/os/IBinder;");
+  if(!sender) sender=pending_field(vm,token,"sender","Landroid/os/IBinder;");
+  if(!sender) {
+    sender=dvm_new_object(vm,dvm_find_class(vm,"lunaria/PendingActivityBinder"));
+    if(!sender) return 0;
+    pending_ref_set(vm,sender,"token",token);
+    (dvm_set_field)(vm,token,"sender","Landroid/os/IBinder;",(union dvm_value){.l=sender});
+  }
+  return sender;
+}
 static bool pending_intent_writeToParcel(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)nargs;
@@ -82353,7 +82441,10 @@ static bool pending_intent_writeToParcel(struct dvm *vm,dvm_ref self,const union
     dvm__throw(vm,"java/lang/IllegalStateException","PendingIntent has no description to write");
     return false;
   }
-  if(!parcel_put_i32(vm,p,rt_get_int(vm,token,"type")) || !parcel_put_i32(vm,p,rt_get_int(vm,token,"requestCode")) ||
+  int type=rt_get_int(vm,token,"type");
+  dvm_ref sender=type==PI_ACTIVITY ? pending_activity_sender(vm,token) : 0;
+  if(!parcel_put_i32(vm,p,type) || (type==PI_ACTIVITY && (!sender || !parcel_put_binder(vm,p,sender))) ||
+      !parcel_put_i32(vm,p,rt_get_int(vm,token,"requestCode")) ||
       !parcel_put_i32(vm,p,rt_get_int(vm,token,"flags")) ||
       !parcel_put_string(vm,p,pending_field(vm,token,"creator","Ljava/lang/String;")) ||
       !intent_write_body(vm,args[0].l,p,intent)) {
@@ -82371,19 +82462,40 @@ static bool pending_intent_creator_create(struct dvm *vm,dvm_ref self,const unio
     dvm__throw(vm,"java/lang/NullPointerException","Parcel");
     return false;
   }
-  const int type=parcel_take_i32(p),request=parcel_take_i32(p),flags=parcel_take_i32(p);
+  const int type=parcel_take_i32(p);
+  dvm_ref sender=type==PI_ACTIVITY ? parcel_take_binder(vm,p) : 0;
+  const int request=parcel_take_i32(p),flags=parcel_take_i32(p);
   dvm_ref creator=0;
   if(!parcel_take_string(vm,p,&creator)) return false;
   dvm_ref intent=dvm_new_object(vm,dvm_find_class(vm,"android/content/Intent"));
   union dvm_value ignored= {0};
-  if(!intent || type<PI_BROADCAST || type>PI_FOREGROUND_SERVICE || !g_process_application) {
+  if(!intent || type<PI_BROADCAST || type>PI_FOREGROUND_SERVICE || (type==PI_ACTIVITY ? !sender : !g_process_application)) {
     dvm__throw(vm,"android/os/BadParcelableException","Parcelable PendingIntent is malformed");
     return false;
   }
   dvm_pin(vm,intent);
   bool ok=map_init(vm,intent,NULL,0,&ignored) && intent_read_body(vm,args[0].l,p,intent) && !p->failed;
   union dvm_value make[4]= {{.l=g_process_application},{.i=request},{.l=intent},{.i=flags}};
-  ok=ok && pending_intent_make(vm,make,type,out);
+  if(ok && sender) {
+    dvm_ref token=0;
+    if(object_is_a(vm,sender,"Llunaria/PendingActivityBinder;"))
+      token=pending_field(vm,sender,"token","Landroid/app/PendingIntent;");
+    else if(object_is_a(vm,sender,"Landroid/os/BinderProxy;")) {
+      /* Keep the description for IntentSender launches with a result. Never
+       * insert a foreign description into this package's local token table. */
+      token=dvm_new_object(vm,dvm_find_class(vm,"android/app/PendingIntent"));
+      if(token) {
+        rt_set_int(vm,token,"type",type);
+        rt_set_int(vm,token,"flags",flags);
+        rt_set_int(vm,token,"requestCode",request);
+        (dvm_set_field)(vm,token,"remote","Landroid/os/IBinder;",(union dvm_value){.l=sender});
+        (dvm_set_field)(vm,token,"creator","Ljava/lang/String;",(union dvm_value){.l=creator});
+        (dvm_set_field)(vm,token,"intent","Landroid/content/Intent;",(union dvm_value){.l=intent});
+      }
+    }
+    out->l=pending_wrap(vm,token);
+    ok=out->l!=0;
+  } else if(ok) ok=pending_intent_make(vm,make,type,out);
   dvm_unpin(vm,intent);
   if(!ok && !dvm_exception(vm)) dvm__throw(vm,"android/os/BadParcelableException","Parcelable PendingIntent is malformed");
   return ok;
@@ -101649,6 +101761,19 @@ static bool rr_send(struct dvm *vm,dvm_ref self,const union dvm_value *args,int 
   if(!ok)return false;
   RETV();
 }
+static bool pending_activity_transact(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  if(args[0].i!=PI_SEND_ACTIVITY) return binder_on_transact(vm,self,args,nargs,out);
+  dvm_ref token=pending_field(vm,self,"token","Landroid/app/PendingIntent;");
+  if(!token || rt_get_int(vm,token,"cancelled")) RETI(0);
+  if(!pending_send_token(vm,token,0)) return false;
+  RETI(1);
+}
+static const struct rt_method rt_pending_activity_binder[]={
+  M("onTransact","(ILandroid/os/Parcel;Landroid/os/Parcel;I)Z",pending_activity_transact),M_END
+};
+static const struct rt_field rt_pending_activity_fields[]={{"token","Landroid/app/PendingIntent;"},F_END};
+
 static bool rr_binder_transact(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   if(args[0].i!=1)return binder_on_transact(vm,self,args,nargs,out);
@@ -103897,6 +104022,9 @@ static const struct rt_class rt_classes[] = {
   { "Llunaria/ResultReceiverTask;", "Ljava/lang/Object;", rt_result_receiver_task,
     rt_result_receiver_task_fields, rt_iface_runnable
   },
+  { "Llunaria/PendingActivityBinder;", "Landroid/os/Binder;", rt_pending_activity_binder,
+    rt_pending_activity_fields, NULL
+  },
   { "Llunaria/ResultReceiverBinder;", "Landroid/os/Binder;", rt_result_receiver_binder,
     rt_result_receiver_binder_fields, NULL
   },
@@ -104632,7 +104760,7 @@ static const struct rt_class rt_classes[] = {
     rt_signing_info_fields, NULL
   },
   { "Landroid/content/pm/InstallSourceInfo;", "Ljava/lang/Object;",
-    rt_install_source_info, NULL, NULL
+    rt_install_source_info, rt_install_source_fields, NULL
   },
   { "Landroid/content/pm/ResolveInfo;", "Ljava/lang/Object;", rt_resolve_info,
     rt_resolve_info_fields, NULL
