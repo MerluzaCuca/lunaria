@@ -161,6 +161,7 @@ static int64_t time_from_local(struct tm *tm, const char *zone)
 /* --- java.util.Date ----------------------------------------------------- */
 
 static bool date_parse(struct dvm *,dvm_ref,const union dvm_value *,int,union dvm_value *);
+static bool jt_toEpochMilli(struct dvm *,dvm_ref,const union dvm_value *,int,union dvm_value *);
 static bool date_init(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                       int nargs, union dvm_value *out)
 {
@@ -2161,7 +2162,26 @@ static const struct rt_field rt_sdf_fields[] = {
   { "calendar", "Ljava/util/Calendar;" }, { "locale", "Ljava/util/Locale;" }, F_END
 };
 
+static bool date_from(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                      int nargs, union dvm_value *out)
+{
+  (void)self;
+  (void)nargs;
+  if (!args[0].l) {
+    dvm__throw(vm, "java/lang/NullPointerException", "instant");
+    return false;
+  }
+  union dvm_value ms = {0};
+  if (!jt_toEpochMilli(vm, args[0].l, NULL, 0, &ms)) return false;
+  struct dvm_class *dc = dvm__class_by_desc(vm, "Ljava/util/Date;");
+  dvm_ref d = dc ? dvm_new_object(vm, dc) : 0;
+  if (!d) return false;
+  time_set_millis(vm, d, ms.j);
+  RETL(d);
+}
+
 static const struct rt_method rt_date[] = {
+  SM("from","(Ljava/time/Instant;)Ljava/util/Date;",date_from),
   SM("parse","(Ljava/lang/String;)J",date_parse),
   M("<init>","(Ljava/lang/String;)V",date_init),
   M("<init>", "()V", date_init),
@@ -2515,6 +2535,35 @@ static bool dtf_withDecimalStyle(struct dvm *vm, dvm_ref self,
   (void)(dvm_set_field)(vm, formatter, "locale", "Ljava/util/Locale;", locale);
   (void)(dvm_set_field)(vm, formatter, "decimalStyle", "Ljava/time/format/DecimalStyle;", ARG(0));
   RETL(formatter);
+}
+
+static bool dtf_withLocale(struct dvm *vm, dvm_ref self,
+                           const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)nargs;
+  if (!ARG(0).l) {
+    dvm__throw(vm, "java/lang/NullPointerException", "locale");
+    return false;
+  }
+  union dvm_value pattern = {0}, locale = {0}, style = {0};
+  (void)(dvm_get_field)(vm, self, "pattern", "Ljava/lang/String;", &pattern);
+  (void)(dvm_get_field)(vm, self, "locale", "Ljava/util/Locale;", &locale);
+  (void)(dvm_get_field)(vm, self, "decimalStyle", "Ljava/time/format/DecimalStyle;", &style);
+  if (locale.l == ARG(0).l) RETL(self);
+  struct dvm_class *c = dvm_object_class(vm, self);
+  dvm_ref formatter = c ? dvm_new_object(vm, c) : 0;
+  if (!formatter) return false;
+  (void)(dvm_set_field)(vm, formatter, "pattern", "Ljava/lang/String;", pattern);
+  (void)(dvm_set_field)(vm, formatter, "locale", "Ljava/util/Locale;", ARG(0));
+  if (style.l) (void)(dvm_set_field)(vm, formatter, "decimalStyle", "Ljava/time/format/DecimalStyle;", style);
+  RETL(formatter);
+}
+
+static bool dtf_withResolverStyle(struct dvm *vm, dvm_ref self,
+                                  const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)vm; (void)args; (void)nargs;
+  RETL(self);
 }
 
 static bool date_toInstant(struct dvm *vm, dvm_ref self,
@@ -3000,6 +3049,34 @@ static const struct rt_method rt_day_of_week[] = {
 static const struct rt_method rt_text_style[] = {
   SM("values", "()[Ljava/time/format/TextStyle;", builtin_enum_values),
   SM("valueOf", "(Ljava/lang/String;)Ljava/time/format/TextStyle;", builtin_enum_values),
+  M_END,
+};
+
+#define JT_CHRONO_UNITS(X) \
+  X(NANOS) X(MICROS) X(MILLIS) X(SECONDS) X(MINUTES) X(HOURS) X(HALF_DAYS) \
+  X(DAYS) X(WEEKS) X(MONTHS) X(YEARS) X(DECADES) X(CENTURIES) X(MILLENNIA) \
+  X(ERAS) X(FOREVER)
+#define JT_CHRONO_UNIT_FIELD(name) { #name, "Ljava/time/temporal/ChronoUnit;" },
+static const struct rt_field rt_chrono_unit_sfields[] = {
+  JT_CHRONO_UNITS(JT_CHRONO_UNIT_FIELD) F_END
+};
+#undef JT_CHRONO_UNIT_FIELD
+#undef JT_CHRONO_UNITS
+static const struct rt_method rt_chrono_unit[] = {
+  SM("values", "()[Ljava/time/temporal/ChronoUnit;", builtin_enum_values),
+  SM("valueOf", "(Ljava/lang/String;)Ljava/time/temporal/ChronoUnit;", builtin_enum_values),
+  M_END,
+};
+
+#define JT_RESOLVER_STYLE_FIELD(name) { #name, "Ljava/time/format/ResolverStyle;" },
+static const struct rt_field rt_resolver_style_sfields[] = {
+  JT_RESOLVER_STYLE_FIELD(STRICT) JT_RESOLVER_STYLE_FIELD(SMART)
+  JT_RESOLVER_STYLE_FIELD(LENIENT) F_END
+};
+#undef JT_RESOLVER_STYLE_FIELD
+static const struct rt_method rt_resolver_style[] = {
+  SM("values", "()[Ljava/time/format/ResolverStyle;", builtin_enum_values),
+  SM("valueOf", "(Ljava/lang/String;)Ljava/time/format/ResolverStyle;", builtin_enum_values),
   M_END,
 };
 
@@ -4358,6 +4435,8 @@ static const struct rt_method rt_local_date_time[] = {
 
 static const struct rt_method rt_date_time_formatter[] = {
   M("withDecimalStyle", "(Ljava/time/format/DecimalStyle;)Ljava/time/format/DateTimeFormatter;", dtf_withDecimalStyle),
+  M("withLocale", "(Ljava/util/Locale;)Ljava/time/format/DateTimeFormatter;", dtf_withLocale),
+  M("withResolverStyle", "(Ljava/time/format/ResolverStyle;)Ljava/time/format/DateTimeFormatter;", dtf_withResolverStyle),
   SM("ofPattern", "(Ljava/lang/String;)Ljava/time/format/DateTimeFormatter;",
   dtf_ofPattern),
   SM("ofPattern",
