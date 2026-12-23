@@ -49,16 +49,20 @@ static inline const char *gstr(ios_va va) { return va ? ios_gp(va) : ""; }
 struct sel_entry { const char *name; ios_va guest; };
 static struct sel_entry *sels;
 static size_t sel_count, sel_cap;
-static uint32_t *sel_hash;               /* 2 * sel_cap slots, zero means empty */
+/* Each of the 2*sel_cap slots holds a one-based ID in its low bits.
+ * Keep the unused high bits of the hash to reject collisions before strcmp. */
+static uint32_t *sel_hash;
 static char *sel_names;
 static size_t sel_left;
-static struct { ios_va ptr, id; } sel_ptr_cache[4096];
+/* Keep full guest addresses and the same 32-bit IDs as sel_hash. */
+static ios_va sel_ptr_cache[4096];
+static uint32_t sel_id_cache[4096];
 
 static uint32_t str_hash(const char *s)
 {
     uint32_t h = 5381;
     while (*s) h = h * 33 + (uint8_t)*s++;
-    return h;
+    return h ^ (h >> 16);
 }
 
 static size_t sel_empty_slot(uint32_t hash)
@@ -69,15 +73,17 @@ static size_t sel_empty_slot(uint32_t hash)
     return i;
 }
 
-static ios_va sel_intern(const char *name, ios_va guest)
+static uint32_t sel_intern(const char *name, ios_va guest)
 {
     uint32_t hash = str_hash(name);
     size_t mask = 2 * sel_cap - 1;
     size_t slot = hash & mask;
+    uint32_t tag = hash & ~mask;
     while (sel_cap && sel_hash[slot]) {
-        uint32_t id = sel_hash[slot];
-        struct sel_entry *entry = &sels[id - 1];
-        if (!strcmp(entry->name, name)) {
+        uint32_t value = sel_hash[slot];
+        uint32_t id = value & mask;
+        if ((value & ~mask) == tag && !strcmp(sels[id - 1].name, name)) {
+            struct sel_entry *entry = &sels[id - 1];
             if (guest && !entry->guest) entry->guest = guest;
             return id;
         }
@@ -88,34 +94,37 @@ static ios_va sel_intern(const char *name, ios_va guest)
         sels = realloc(sels, sel_cap * sizeof *sels);
         free(sel_hash);
         sel_hash = calloc(2 * sel_cap, sizeof *sel_hash);
-        for (size_t i = 0; i < sel_count; i++)
-            sel_hash[sel_empty_slot(str_hash(sels[i].name))] = i + 1;
+        mask = 2 * sel_cap - 1;
+        for (size_t i = 0; i < sel_count; i++) {
+            uint32_t h = str_hash(sels[i].name);
+            sel_hash[sel_empty_slot(h)] = (h & ~mask) | (i + 1);
+        }
         slot = sel_empty_slot(hash);
+        tag = hash & ~mask;
     }
     size_t len = strlen(name) + 1;
     /* Names live as long as the runtime. Existing entries retain older blocks. */
-    /* Keep frequent strcmp reads aligned even for odd-length names. */
-    size_t stride = (len + 7) & ~(size_t)7;
-    if (stride > sel_left) {
-        sel_left = stride > 16384 ? stride : 16384;
+    if (len > sel_left) {
+        sel_left = len > 16384 ? len : 16384;
         sel_names = malloc(sel_left);
     }
     memcpy(sel_names, name, len);
     sels[sel_count] = (struct sel_entry){sel_names, guest};
-    sel_names += stride;
-    sel_left -= stride;
-    sel_hash[slot] = ++sel_count;
+    sel_names += len;
+    sel_left -= len;
+    sel_hash[slot] = tag | ++sel_count;
     return sel_count;
 }
 
 /* Selector id for a guest SEL (a pointer to the selector's C string). */
 static ios_va sel_of(ios_va ptr)
 {
+    if (!ptr) return 0;
     ios_va slot = (ptr >> 2) & 4095;
-    if (sel_ptr_cache[slot].ptr == ptr) return sel_ptr_cache[slot].id;
-    ios_va id = sel_intern(gstr(ptr), ptr);
-    sel_ptr_cache[slot].ptr = ptr;
-    sel_ptr_cache[slot].id = id;
+    if (sel_ptr_cache[slot] == ptr) return sel_id_cache[slot];
+    uint32_t id = sel_intern(gstr(ptr), ptr);
+    sel_ptr_cache[slot] = ptr;
+    sel_id_cache[slot] = id;
     return id;
 }
 
@@ -134,41 +143,39 @@ struct cls {
     struct cls *super;
     ios_va ro;            /* guest class_ro_t, 0 for host classes */
     ios_va instance_size;
+    uint8_t has_methods;                 /* Methods may be replaced but never removed. */
     uint8_t meta, slid, imported;         /* named by an import: a host class unless an image defines it */
 };
 
 static struct cls **cls_table;           /* by guest address */
 static ios_va cls_table_cap, cls_count;
 
+static struct cls **cls_slot(struct cls **table, size_t cap, ios_va addr)
+{
+    size_t i = (addr >> 4) * 2654435761u & (cap - 1);
+    while (table[i] && table[i]->addr != addr) i = (i + 1) & (cap - 1);
+    return &table[i];
+}
+
 static struct cls *cls_find(ios_va addr)
 {
-    if (!cls_table_cap) return NULL;
-    ios_va i = (addr >> 4) * 2654435761u & (cls_table_cap - 1);
-    while (cls_table[i]) {
-        if (cls_table[i]->addr == addr) return cls_table[i];
-        i = (i + 1) & (cls_table_cap - 1);
-    }
-    return NULL;
+    return cls_table_cap ? *cls_slot(cls_table, cls_table_cap, addr) : NULL;
 }
 
 static void cls_add(struct cls *c)
 {
     if (cls_count * 2 >= cls_table_cap) {
-        ios_va cap = cls_table_cap ? cls_table_cap * 2 : 1024;
+        size_t cap = cls_table_cap ? cls_table_cap * 2 : 1024;
         struct cls **table = calloc(cap, sizeof *table);
-        for (ios_va k = 0; k < cls_table_cap; k++) {
-            if (!cls_table[k]) continue;
-            ios_va i = (cls_table[k]->addr >> 4) * 2654435761u & (cap - 1);
-            while (table[i]) i = (i + 1) & (cap - 1);
-            table[i] = cls_table[k];
+        for (size_t k = 0; k < cls_table_cap; k++) {
+            struct cls *entry = cls_table[k];
+            if (entry) *cls_slot(table, cap, entry->addr) = entry;
         }
         free(cls_table);
         cls_table = table;
         cls_table_cap = cap;
     }
-    ios_va i = (c->addr >> 4) * 2654435761u & (cls_table_cap - 1);
-    while (cls_table[i]) i = (i + 1) & (cls_table_cap - 1);
-    cls_table[i] = c;
+    *cls_slot(cls_table, cls_table_cap, c->addr) = c;
     cls_count++;
 }
 
@@ -181,8 +188,7 @@ static size_t name_count, name_cap;
 static uint32_t *name_slot(const char *name)
 {
     size_t mask = 2 * name_cap - 1;
-    uint32_t hash = str_hash(name);
-    size_t i = (hash ^ (hash >> 16)) & mask;
+    size_t i = str_hash(name) & mask;
     while (name_index[i] && strcmp(names[name_index[i] - 1].cls->name, name))
         i = (i + 1) & mask;
     return &name_index[i];
@@ -341,7 +347,11 @@ static void method_put(ios_va cls, ios_va sel, ios_va imp, ios_host_fn fn)
         mtab_cap = cap;
         m = method_slot(mtab, cap, cls, sel);
     }
-    if (!m->cls) ++mtab_count;
+    if (!m->cls) {
+        ++mtab_count;
+        struct cls *owner = cls_find(cls);
+        if (owner) owner->has_methods = 1;
+    }
     *m = (struct method){cls, sel, imp, fn};
 }
 
@@ -583,8 +593,7 @@ static int class_absent(struct cls *c)
 {
     for (; c; c = c->super) {
         if (!strcmp(c->name, "NSObject")) return 0;
-        if (!c->imported) return 0;
-        for (ios_va i = 0; i < mtab_cap; i++) if (mtab[i].cls == c->addr) return 0;
+        if (!c->imported || c->has_methods) return 0;
         if (c->super && strcmp(c->super->name, "NSObject")) continue;
         return 1;
     }

@@ -29,6 +29,9 @@
 #include <fcntl.h>
 #include <time.h>
 #include <alsa/asoundlib.h>
+#ifdef __SSE2__
+#include <emmintrin.h>
+#endif
 
 #include "ios_host.h"
 #include "ios_objc.h"
@@ -262,7 +265,9 @@ enum { AL_BUFFER_PARAM = 0x1009, AL_LOOPING_PARAM = 0x1007, AL_GAIN_PARAM = 0x10
 #define AL_MAX_BUFFERS 4096
 #define AL_MAX_SOURCES 256
 #define AL_QUEUE 64
-#define AL_INLINE 3
+#define AL_INLINE 4
+/* The byte-sized head wraps independently of each power-of-two ring size. */
+_Static_assert(256 % AL_QUEUE == 0 && 256 % AL_INLINE == 0, "OpenAL ring size");
 struct al_buffer {
     int frames, freq;
     uint8_t used, channels, bytes;
@@ -272,8 +277,11 @@ struct al_source {
     uint16_t state;
     uint8_t used, looping, relative, head, queued, processed;
     float gain, pitch, x, y, z;
-    unsigned queue[AL_INLINE];                    /* Short sounds stay inline. */
-    unsigned *stream;                     /* Full ring for queued playback. */
+    uint8_t stream_capacity; /* Zero selects the inline ring. */
+    union {
+        unsigned queue[AL_INLINE];
+        unsigned *stream;
+    };
     double position;                      /* frames into the current buffer */
 };
 static struct al_buffer al_buffers[AL_MAX_BUFFERS];
@@ -434,7 +442,7 @@ static void al_delete_sources(ios_reg *r)
     for (int i = 0; i < (int)r[0]; i++) {
         struct al_source *s = al_source_of(ids[i]);
         if (!s) continue;
-        free(s->stream);
+        if (s->stream_capacity) free(s->stream);
         *s = (struct al_source){0};
         if (ids[i] < al_next_source) al_next_source = ids[i];
     }
@@ -446,8 +454,8 @@ static void source_set_buffer(struct al_source *s, unsigned buffer)
     s->head = s->processed = 0;
     s->queued = buffer != 0;
     s->position = 0;
-    free(s->stream);
-    s->stream = NULL;
+    if (s->stream_capacity) free(s->stream);
+    s->stream_capacity = 0;
     s->queue[0] = buffer;
     if (s->state != AL_PLAYING && s->state != AL_PAUSED) s->state = AL_INITIAL;
 }
@@ -488,7 +496,8 @@ static void al_sourcefv(ios_reg *r)                /* (source, param, const floa
 }
 static unsigned al_buffer_at(const struct al_source *s, unsigned index)
 {
-    return s->stream ? s->stream[(s->head + index) % AL_QUEUE] : s->queue[index];
+    unsigned slot = s->head + index;
+    return s->stream_capacity ? s->stream[slot & (s->stream_capacity - 1)] : s->queue[slot % AL_INLINE];
 }
 static unsigned al_current_buffer(const struct al_source *s)
 {
@@ -579,34 +588,73 @@ static void al_drop_buffers(struct al_source *s, unsigned n)
 {
     s->queued -= n;
     s->processed -= n;
-    if (s->stream) s->head = (s->head + n) % AL_QUEUE;
-    else if (s->queued) memmove(s->queue, s->queue + n, s->queued * sizeof *s->queue);
+    s->head += n;
+}
+static inline void al_copy_buffers(struct al_source *s, unsigned *ids, unsigned n)
+{
+    if (!s->stream_capacity) {
+        for (unsigned i = 0; i < n; ++i) ids[i] = s->queue[(s->head + i) % AL_INLINE];
+        return;
+    }
+    if (!n) return;
+    if (n == 1) { *ids = al_buffer_at(s, 0); return; }
+    unsigned capacity = s->stream_capacity;
+    const unsigned *ring = s->stream;
+    unsigned head = s->head & (capacity - 1);
+    unsigned first = n < capacity - head ? n : capacity - head;
+    memcpy(ids, ring + head, first * sizeof *ids);
+    if (n > first) memcpy(ids + first, ring, (n - first) * sizeof *ids);
+}
+static unsigned al_grow_queue(struct al_source *s, unsigned capacity, unsigned needed)
+{
+    do capacity *= 2; while (capacity < AL_QUEUE && capacity < needed);
+    unsigned *stream = malloc(capacity * sizeof *stream);
+    if (!stream) { al_error = 0xA005; return 0; }
+    al_copy_buffers(s, stream, s->queued);
+    if (s->stream_capacity) free(s->stream);
+    s->stream = stream;
+    s->stream_capacity = capacity;
+    s->head = 0;
+    return capacity;
+}
+static __attribute__((noinline)) void al_append_stream(struct al_source *s, const unsigned *ids, unsigned n)
+{
+    unsigned capacity = s->stream_capacity ? s->stream_capacity : AL_INLINE;
+    if (s->queued + n > capacity && capacity < AL_QUEUE) {
+        capacity = al_grow_queue(s, capacity, s->queued + n);
+        if (!capacity) return;
+    }
+    unsigned *ring = s->stream;
+    /* Reclaim processed entries only when the batch would overflow. */
+    if (s->queued + n > AL_QUEUE) {
+        al_drop_buffers(s, s->processed);
+        if (s->queued + n > AL_QUEUE) {
+            al_error = 0xA004;
+            n = AL_QUEUE - s->queued;
+            if (!n) return;
+        }
+    }
+    unsigned tail = (s->head + s->queued) & (capacity - 1);
+    s->queued += n;
+    if (n == 1) { ring[tail] = *ids; return; }
+    unsigned first = n < capacity - tail ? n : capacity - tail;
+    memcpy(ring + tail, ids, first * sizeof *ids);
+    if (n > first) memcpy(ring, ids + first, (n - first) * sizeof *ids);
 }
 static void al_queue_buffers(ios_reg *r)           /* (source, n, const ALuint *) */
 {
     struct al_source *s = al_source_of((unsigned)r[0]);
-    const unsigned *ids = gp(r[2]);
-    int n = (int)r[1];
     if (!s) { al_error = 0xA001; return; }
-    if (n <= 0) return;
-    if (!s->stream) {
-        if (n <= AL_INLINE - s->queued) {
-            memcpy(s->queue + s->queued, ids, n * sizeof *ids);
-            s->queued += n;
-            return;
-        }
-        s->stream = malloc(AL_QUEUE * sizeof *s->stream);
-        if (!s->stream) { al_error = 0xA005; return; }
-        memcpy(s->stream, s->queue, s->queued * sizeof *s->stream);
+    if ((int)r[1] <= 0) return;
+    unsigned n = (unsigned)r[1];
+    const unsigned *ids = gp(r[2]);
+    if (!s->stream_capacity && s->queued + n <= AL_INLINE) {
+        for (unsigned i = 0; i < n; ++i)
+            s->queue[(s->head + s->queued + i) % AL_INLINE] = ids[i];
+        s->queued += n;
+        return;
     }
-    for (int i = 0; i < n; i++) {
-        if (s->queued == AL_QUEUE) {
-            if (!s->processed) { al_error = 0xA004; return; }
-            al_drop_buffers(s, s->processed);
-        }
-        s->stream[(s->head + s->queued) % AL_QUEUE] = ids[i];
-        ++s->queued;
-    }
+    al_append_stream(s, ids, n);
 }
 static void al_unqueue_buffers(ios_reg *r)         /* (source, n, ALuint *) */
 {
@@ -614,7 +662,7 @@ static void al_unqueue_buffers(ios_reg *r)         /* (source, n, ALuint *) */
     unsigned *ids = gp(r[2]);
     int n = (int)r[1];
     if (!s || n < 0 || n > s->processed) { al_error = 0xA004; return; }
-    for (int i = 0; i < n; i++) ids[i] = al_buffer_at(s, i);
+    al_copy_buffers(s, ids, n);
     al_drop_buffers(s, n);
 }
 
@@ -729,35 +777,56 @@ static void al_advance(int32_t *sum, int frames)
     }
 }
 
-/* ALSA requests at most FRAMES stereo frames. Clip only after summing. */
-static void al_mix(int16_t *out, int frames)
+/* Pack the clipped S16 output into the consumed half of the S32 accumulator.
+ * Read each group before writing it. ALSA consumes the resulting native bytes. */
+static void al_mix_pcm(int32_t *sum, int frames)
 {
-    int32_t sum[FRAMES * 2];
-    memset(sum, 0, (size_t)frames * 2 * sizeof *sum);
+    int samples = frames * 2;
+    memset(sum, 0, (size_t)samples * sizeof *sum);
     al_advance(sum, frames);
-    for (int i = 0; i < frames * 2; i++)
-        out[i] = (int16_t)(sum[i] > 32767 ? 32767 : sum[i] < -32768 ? -32768 : sum[i]);
+    uint8_t *out = (uint8_t *)sum;
+    int i = 0;
+#ifdef __SSE2__
+    for (; i + 8 <= samples; i += 8) {
+        __m128i lo = _mm_loadu_si128((const __m128i_u *)(sum + i));
+        __m128i hi = _mm_loadu_si128((const __m128i_u *)(sum + i + 4));
+        _mm_storeu_si128((__m128i_u *)(out + 2*i), _mm_packs_epi32(lo, hi));
+    }
+#endif
+    for (; i < samples; ++i) {
+        int16_t sample = (int16_t)(sum[i] > 32767 ? 32767 : sum[i] < -32768 ? -32768 : sum[i]);
+        memcpy(out + 2*i, &sample, sizeof sample);
+    }
 }
+
+/* Shared by OpenAL S16 and AudioQueue signed PCM up to stereo S32. */
+_Alignas(int32_t) static const int16_t pcm_silence[FRAMES * 4];
+
 /* ALSA can read a single unmodified stereo span directly from the buffer.
  * Leave queue transitions, panning, resampling and clipping to the mixer. */
 static const int16_t *al_direct_pcm(unsigned id, int frames)
 {
     struct al_source *s = &al_sources[id];
+    if (!al_listener_gain || (!s->gain && !al_next_playing(id))) {
+        al_advance(NULL, frames);
+        return pcm_silence;
+    }
     if (s->gain != 1 || al_listener_gain != 1 || s->pitch != 1 || s->x)
         return NULL;
     const struct al_buffer *b = al_buffer_of(al_current_buffer(s));
-    if (!b || !b->pcm || b->bytes != 2 || b->channels != 2 || b->freq != AL_RATE ||
+    if (!b || b->freq != AL_RATE ||
         s->position > b->frames - frames || s->position != (int)s->position || al_next_playing(id))
         return NULL;
-    const int16_t *pcm = (const int16_t *)b->pcm + 2 * (int)s->position;
+    if (b->pcm && (b->bytes != 2 || b->channels != 2)) return NULL;
+    const int16_t *pcm = b->pcm ? (const int16_t *)b->pcm + 2 * (int)s->position : pcm_silence;
     s->position += frames;
     return pcm;
 }
-/* Keep both scratch arrays off the direct playback stack. */
+/* Keep the accumulator off the direct playback stack. */
 static __attribute__((noinline)) snd_pcm_sframes_t al_write_mixed(int frames)
 {
-    int16_t out[FRAMES * 2];
-    al_mix(out, frames);
+    int32_t out[FRAMES * 2];
+    al_mix_pcm(out, frames);
     return snd_pcm_writei(al_pcm, out, (snd_pcm_uframes_t)frames);
 }
 
@@ -1100,14 +1169,16 @@ struct output_queue {
     float volume;
     struct mp3_feed *decoder;
     snd_pcm_format_t format;
-    uint8_t *scratch;
-    size_t capacity;
     snd_pcm_t *device;
     int running, draining;
 };
 static struct output_queue *queues;
 static int queue_runner;
 static uint32_t queue_call;
+/* The sole queue runner consumes each conversion with snd_pcm_writei
+ * before moving on to the next queue. */
+static uint8_t *queue_scratch;
+static size_t queue_capacity;
 
 static struct output_queue *queue_for(uint32_t ref)
 {
@@ -1148,6 +1219,32 @@ static void queue_current_time(ios_reg *r)
     if (r[3]) *(uint8_t *)gp(r[3]) = 0;
     r[0] = 0;
 }
+/* Match lrint(sample * (double)volume), including ties and the current
+ * rounding mode. PCM buffers can start at an unaligned guest address. */
+static void scale_s16(uint8_t *dst, const uint8_t *src, size_t bytes, double volume)
+{
+    size_t i = 0;
+#ifdef __SSE2__
+    const __m128d gain = _mm_set1_pd(volume);
+    for (; i + 8 <= bytes; i += 8) {
+        __m128i samples = _mm_loadl_epi64((const __m128i_u *)(src + i));
+        __m128i words = _mm_srai_epi32(_mm_unpacklo_epi16(samples, samples), 16);
+        __m128d lo = _mm_cvtepi32_pd(words);
+        __m128d hi = _mm_cvtepi32_pd(_mm_srli_si128(words, 8));
+        __m128i a = _mm_cvtpd_epi32(_mm_mul_pd(lo, gain));
+        __m128i b = _mm_cvtpd_epi32(_mm_mul_pd(hi, gain));
+        __m128i scaled = _mm_unpacklo_epi64(a, b);
+        _mm_storel_epi64((__m128i_u *)(dst + i), _mm_packs_epi32(scaled, scaled));
+    }
+#endif
+    for (; i < bytes; i += 2) {
+        int16_t sample;
+        memcpy(&sample, src + i, 2);
+        sample = (int16_t)lrint(sample * volume);
+        memcpy(dst + i, &sample, 2);
+    }
+}
+
 /* Nonblocking writes may consume only a prefix. Bound both the scratch
  * buffer and the amount of work repeated after a short write. */
 static const void *queue_samples(struct output_queue *q, const uint8_t *src, uint32_t *frames)
@@ -1159,28 +1256,18 @@ static const void *queue_samples(struct output_queue *q, const uint8_t *src, uin
      * byte order. Keep floating-point scaling and unsigned bias separate. */
     bool silent = q->volume == 0 && (q->format == SND_PCM_FORMAT_S16 ||
                   (snd_pcm_format_float(q->format) == 0 && snd_pcm_format_signed(q->format) > 0));
-    if (silent) {
-        static const int32_t silence[FRAMES * 2];
-        if (bytes <= sizeof silence) return silence;
-    }
-    if (bytes > q->capacity) {
-        uint8_t *data = realloc(q->scratch, bytes);
+    if (silent && bytes <= sizeof pcm_silence) return pcm_silence;
+    if (bytes > queue_capacity) {
+        uint8_t *data = realloc(queue_scratch, bytes);
         if (!data) return NULL;
-        q->scratch = data;
-        q->capacity = bytes;
+        queue_scratch = data;
+        queue_capacity = bytes;
     }
     if (silent || (q->volume == 0 && q->format == SND_PCM_FORMAT_U8))
-        return memset(q->scratch, silent ? 0 : 128, bytes);
-    /* Guest buffers need not be aligned. Constant-size copies allow native
-     * loads and stores without aliasing the guest's sample type. */
+        return memset(queue_scratch, silent ? 0 : 128, bytes);
     if (q->format == SND_PCM_FORMAT_S16) {
-        for (size_t i = 0; i < bytes; i += 2) {
-            int16_t sample;
-            memcpy(&sample, src + i, 2);
-            sample = (int16_t)lrint(sample * (double)q->volume);
-            memcpy(q->scratch + i, &sample, 2);
-        }
-        return q->scratch;
+        scale_s16(queue_scratch, src, bytes, q->volume);
+        return queue_scratch;
     }
     if (snd_pcm_format_float(q->format) > 0) {
         bool swap = q->format != SND_PCM_FORMAT_FLOAT;
@@ -1193,9 +1280,9 @@ static const void *queue_samples(struct output_queue *q, const uint8_t *src, uin
             sample *= q->volume;
             memcpy(&word, &sample, 4);
             if (swap) word = __builtin_bswap32(word);
-            memcpy(q->scratch + i, &word, 4);
+            memcpy(queue_scratch + i, &word, 4);
         }
-        return q->scratch;
+        return queue_scratch;
     }
     unsigned width = snd_pcm_format_physical_width(q->format) / 8;
     unsigned bits = snd_pcm_format_width(q->format);
@@ -1209,9 +1296,9 @@ static const void *queue_samples(struct output_queue *q, const uint8_t *src, uin
         int64_t sample = (int64_t)((value ^ sign) & (bias*2u-1)) - bias;
         value = (uint32_t)(llrint(sample * (double)q->volume) + bias) ^ sign;
         for (unsigned i = 0; i < width; i++)
-            q->scratch[off+i] = (uint8_t)(value >> (8*(big ? width-i-1 : i)));
+            queue_scratch[off+i] = (uint8_t)(value >> (8*(big ? width-i-1 : i)));
     }
-    return q->scratch;
+    return queue_scratch;
 }
 static void queue_parameter(ios_reg *r)
 {
@@ -1469,7 +1556,12 @@ static void queue_dispose(ios_reg *r)
         struct aq_buffer *b = q->buffers;
         q->buffers = b->owned; ios_free(b->ref); free(b->decoded); free(b);
     }
-    ios_free(q->ref); free(q->scratch); free(q); r[0] = 0;
+    if (!queues) {
+        free(queue_scratch);
+        queue_scratch = NULL;
+        queue_capacity = 0;
+    }
+    ios_free(q->ref); free(q); r[0] = 0;
 }
 struct player {
     struct player *next;

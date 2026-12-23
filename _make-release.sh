@@ -15,7 +15,7 @@
 #   ./_make-release.sh --push              # タグを自動的にリモートへプッシュ (確認省略)
 #   ./_make-release.sh --no-upload         # ビルドのみ (GitHub Release を作らない)
 #   ./_make-release.sh --no-framework      # runtime/framework-res (Android SDK Platform 31 のリソース) を導入しない
-#                                          # 既定では scripts/install-framework.py で導入し、成果物に同梱する
+#                                          # 既定では scripts/install-framework.sh で導入し、成果物に同梱する
 #   ./_make-release.sh --sync-os           # リリース後に yui0/qBerryOS へアセットを同期
 #
 # ビルド成果物 (Makefile の `make dist` が作る。名前は lunaria-YYYY-MM-DD-<os>-<arch>.*):
@@ -285,8 +285,9 @@ if [[ "$HOST_OS" == "Linux" ]] && command -v apt-get &>/dev/null; then
     libboost-dev libglfw3-dev libgles2-mesa-dev libegl1-mesa-dev
     libasound2-dev libbsd-dev libunwind-dev zlib1g-dev libvulkan-dev libplist-dev libglib2.0-dev
     libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev
-    python3 curl jq zip unzip bzip2 xz-utils zstd git
+    curl jq zip unzip bzip2 xz-utils zstd git
   )
+  # python3 は使わない (同梱・依存取得・framework 導入はすべてシェルスクリプト)
   [[ "$LINUX_CROSS" == "true" ]] && APT_PKGS+=("crossbuild-essential-$APT_CROSS_ARCH")
   APT_MISSING=()
   for p in "${APT_PKGS[@]}"; do
@@ -398,14 +399,27 @@ APT_EOF
         fi
       fi
       sudo apt-get update -qq || true
-      sudo apt-get install -y --no-install-recommends \
+      # 安全弁: 既存パッケージの削除 (Remv) を伴う場合は実行しない。
+      # 対向アーキの libglib2.0-dev は python3:<cross> を要求し、native の python3 と
+      # 同居できず python3 / ubuntu-server 等を丸ごと削除してしまう (実害あり)。
+      # その場合は multiarch を諦め、後段の deb 展開 sysroot (インストールしない) を使う。
+      apt_cross_install_safe() {
+        local sim
+        sim="$(sudo apt-get -s install -y --no-install-recommends "$@" 2>&1)" || return 1
+        if grep -q '^Remv' <<<"$sim"; then
+          warn "apt が既存パッケージの削除を要求するため中止: $*"
+          return 1
+        fi
+        sudo apt-get install -y --no-install-recommends "$@"
+      }
+      apt_cross_install_safe \
         "${CROSS_DEV_PKGS[@]/%/:$APT_CROSS_ARCH}" \
         "${CROSS_RUNTIME_PKGS[@]/%/:$APT_CROSS_ARCH}" || \
-        warn "対向アーキの -dev パッケージを一括インストールできませんでした。個別に再試行します。"
+        warn "対向アーキの -dev パッケージを multiarch で入れられません。個別に試し、無理なものは sysroot で賄います。"
       for p in "${CROSS_DEV_PKGS[@]}" "${CROSS_RUNTIME_PKGS[@]}"; do
         dpkg -s "$p:$APT_CROSS_ARCH" &>/dev/null || \
-          sudo apt-get install -y --no-install-recommends "$p:$APT_CROSS_ARCH" || \
-          warn "$p:$APT_CROSS_ARCH をインストールできませんでした"
+          apt_cross_install_safe "$p:$APT_CROSS_ARCH" || \
+          warn "$p:$APT_CROSS_ARCH は multiarch では入れません (sysroot にフォールバック)"
       done
     fi
     # multiarch で GLFW/EGL が入らない場合 (panfork Mesa 等) は sysroot へフォールバック
@@ -434,7 +448,6 @@ check_cmd() { command -v "$1" &>/dev/null || die "$1 が見つかりません。
 check_cmd make
 check_cmd git
 check_cmd cmake
-check_cmd python3
 # iOS ゲスト用 dylib (ios_libcpp64 / MetalHost) のリンクに必要 (Linux ホストの apt: lld)
 if [[ "$HOST_OS" == "Linux" ]]; then
   check_cmd clang
@@ -488,8 +501,19 @@ if [[ "$HOST_OS" == "Linux" && "$LINUX_CROSS" == "true" ]]; then
   [[ -z "$CROSS_LIB_FLAGS" ]] && CROSS_LIB_FLAGS="$(cross_link_flags)"
 fi
 if [[ "$BUILD_WINDOWS" == "true" ]]; then
-  for c in x86_64-w64-mingw32-gcc x86_64-w64-mingw32-g++ ninja zip curl bunzip2; do check_cmd "$c"; done
+  for c in x86_64-w64-mingw32-gcc x86_64-w64-mingw32-g++ ninja zip curl bunzip2 zstd; do check_cmd "$c"; done
 fi
+
+# ── TLS/暗号ライブラリ (luna_ossl + mbedtls) の存在確認 ──
+# 無いと CPPFLAGS が本物の OpenSSL ヘッダ (Windows 依存の ucrt64 等) を拾い、
+# 最後のリンクで SHA1 / DES_ede3_cbc_encrypt などが undefined symbol になる。
+for path in src/thirdparty/luna_ossl/{lo_core.c,lo_cipher.c,luna_ossl.h} \
+            src/thirdparty/luna_ossl/openssl/{sha,des}.h \
+            src/thirdparty/mbedtls/library/{sha1,des}.c \
+            LICENSE LICENSE.musl LICENSE.unicode scripts/make-dist.sh; do
+  [[ -s "$SCRIPT_DIR/$path" ]] \
+    || die "必須ファイルがありません: $SCRIPT_DIR/$path。src/thirdparty/luna_ossl と mbedtls を git に追加して push し、ビルド先を更新してください (LICENSE* は配布物に同梱するため必須)。"
+done
 
 # ── サブモジュール ─────────────────────────────────────
 info "サブモジュールを更新中..."
@@ -497,7 +521,7 @@ git submodule update --init --recursive
 
 # ── framework リソース (WebView など Java UI のレイアウト解決に必要) ──
 # Google の Android SDK Platform 31 から無改変で取り出す。導入済みなら何もしない。
-# アーカイブの SHA1 は install-framework.py が検証する。
+# アーカイブの SHA1 は install-framework.sh が検証する。
 if [[ "$INSTALL_FRAMEWORK" == "true" && ! -s runtime/framework-res/resources.arsc ]]; then
   FRAMEWORK_ZIP="${FRAMEWORK_ZIP:-${XDG_CACHE_HOME:-$HOME/.cache}/lunaria/platform-31_r01.zip}"
   if [[ ! -s "$FRAMEWORK_ZIP" ]]; then
@@ -508,7 +532,7 @@ if [[ "$INSTALL_FRAMEWORK" == "true" && ! -s runtime/framework-res/resources.ars
       && mv "$FRAMEWORK_ZIP.part" "$FRAMEWORK_ZIP" || die "platform-31_r01.zip を取得できません"
   fi
   info "framework リソースを導入中..."
-  python3 scripts/install-framework.py "$FRAMEWORK_ZIP" || die "install-framework.py が失敗しました"
+  sh scripts/install-framework.sh "$FRAMEWORK_ZIP" || die "install-framework.sh が失敗しました"
 fi
 
 # ── タグ (make dist は git describe でバージョンを決めるので先に作る) ──

@@ -15,6 +15,9 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#if defined(__x86_64__) && defined(__GNUC__)
+#include <tmmintrin.h>
+#endif
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -233,7 +236,7 @@ int luna_play_active(void);
 void luna_record_last_path(char *out, size_t capacity);
 
 /* BGRA <-> RGBA. Source and destination may be identical or unaligned. */
-static inline void luna_swap_rb(uint8_t *dst, const uint8_t *src, size_t count)
+static inline void luna_swap_rb_generic(uint8_t *dst, const uint8_t *src, size_t count)
 {
 #if defined(__GNUC__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
     typedef uint32_t pixels4 __attribute__((vector_size(16)));
@@ -254,6 +257,33 @@ static inline void luna_swap_rb(uint8_t *dst, const uint8_t *src, size_t count)
         dst[4*i+2] = r;
         dst[4*i+3] = src[4*i+3];
     }
+}
+
+#if defined(__x86_64__) && defined(__GNUC__)
+__attribute__((target("ssse3")))
+static inline void luna_swap_rb_groups(uint8_t *dst, const uint8_t *src, size_t count)
+{
+    const __m128i rb = _mm_setr_epi8(2,1,0,3, 6,5,4,7, 10,9,8,11, 14,13,12,15);
+    while (count >= 4) {
+        __m128i v = _mm_loadu_si128((const __m128i_u *)src);
+        _mm_storeu_si128((__m128i_u *)dst, _mm_shuffle_epi8(v, rb));
+        src += 16;
+        dst += 16;
+        count -= 4;
+    }
+    luna_swap_rb_generic(dst, src, count);
+}
+#endif
+
+static inline void luna_swap_rb(uint8_t *dst, const uint8_t *src, size_t count)
+{
+#if defined(__x86_64__) && defined(__GNUC__)
+    if (count >= 4 && __builtin_cpu_supports("ssse3")) {
+        luna_swap_rb_groups(dst, src, count);
+        return;
+    }
+#endif
+    luna_swap_rb_generic(dst, src, count);
 }
 
 /* Framework windows and overlay */
@@ -322,6 +352,13 @@ void luna_overlay_set_ime(const char *html, const char *css);
  * below the input method.  It never takes pointer input.  NULL html clears
  * it. */
 void luna_overlay_set_toast(const char *html, const char *css);
+/* The performance HUD: frame rate and frame times, process and busiest-thread
+ * CPU, GPU busy and VRAM (DRM fdinfo), resident memory.  Off by default;
+ * LUNARIA_HUD=1 or the Display menu turns it on.  Off, it costs one relaxed
+ * load per guest present (luna_hud_frame) and nothing else. */
+void luna_hud_frame(void);
+void luna_hud_set(bool on);
+bool luna_hud_shown(void);
 /* Host guidance after a requested Google service cannot be bound.
  * Successful rebinding clears it. Guest return values are unchanged. */
 void luna_overlay_google_service(const char *package, bool connected);
@@ -562,6 +599,8 @@ void luna_comp_stop(void);
 
 /* True once started and running. */
 bool luna_comp_active(void);
+/* True when the compositor can publish the final window to QFKey. */
+bool luna_comp_captures_qfkey(void);
 
 /* Saves the next frame the compositor puts on screen to `path` (a .png): the
  * window as the user sees it, emulator UI included.  Any thread; the file is
@@ -576,6 +615,10 @@ bool luna_snapshot_save_window(const char *path, int w, int h);
  * Copies it into a free slot and queues it.  `swap_interval` is the guest's
  * eglSwapInterval. */
 void luna_comp_submit(int w, int h, int swap_interval);
+/* Copy the current ES2 framebuffer. False requests CPU readback. */
+bool luna_comp_submit_es2(int w, int h, int swap_interval);
+/* Metal can fall back to CPU readback until the drawable changes size. */
+bool luna_comp_submit_metal(int w, int h, unsigned int framebuffer);
 bool luna_comp_submit_framebuffer(int w, int h, int swap_interval, unsigned int framebuffer, bool top_first);
 
 /* A frame that is already in host memory: `w` x `h` pixels of four bytes,
@@ -585,6 +628,11 @@ bool luna_comp_submit_framebuffer(int w, int h, int swap_interval, unsigned int 
  * while the previous frame has not been taken yet. */
 void luna_comp_submit_pixels(int w, int h, const void *pixels, int stride,
                              bool bgra, int swap_interval);
+
+/* FIFO Vulkan readback, tightly packed and top row first. The owner must
+ * reclaim the mapping before its next GPU write or before unmapping it. */
+void luna_comp_submit_mapping(int w, int h, const void *pixels, bool bgra);
+void luna_comp_reclaim_mapping(const void *pixels);
 
 /* Acquire tightly packed RGBA storage for GL readback. The producer owns
  * the returned buffer until it submits it, even if the compositor stops. */
@@ -654,6 +702,20 @@ static inline void android_pixels_rgba(uint8_t *out, const uint8_t *in,
 #include "lunaria_os.h"
 #endif
 
+#if defined(__x86_64__) && defined(__GNUC__)
+/* Pack four RGBA pixels per shuffle. The next group or the scalar tail
+ * overwrites the four spare bytes, so leave at least two pixels. */
+__attribute__((target("ssse3")))
+static inline void snapshot_rgb_groups(uint8_t *dst, const uint8_t *src, size_t groups)
+{
+  const __m128i rgb = _mm_setr_epi8(0,1,2, 4,5,6, 8,9,10, 12,13,14, -1,-1,-1,-1);
+  for (size_t i = 0; i < groups; ++i) {
+    __m128i pixels = _mm_loadu_si128((const __m128i_u *)(src + i * 16));
+    _mm_storeu_si128((__m128i_u *)(dst + i * 12), _mm_shuffle_epi8(pixels, rgb));
+  }
+}
+#endif
+
 /* Prefix an RGB row with the PNG filter byte. With in-place GL input,
  * shifting the first pixel right makes the remaining writes safe. */
 static inline void snapshot_rgb_row(uint8_t *dst, const uint8_t *src, size_t width)
@@ -663,6 +725,15 @@ static inline void snapshot_rgb_row(uint8_t *dst, const uint8_t *src, size_t wid
   dst += 4;
   src += 4;
   --width;
+#if defined(__x86_64__) && defined(__GNUC__)
+  if (width >= 6 && __builtin_cpu_supports("ssse3")) {
+    size_t groups = (width - 2) / 4;
+    snapshot_rgb_groups(dst, src, groups);
+    dst += groups * 12;
+    src += groups * 16;
+    width -= groups * 4;
+  }
+#endif
   /* The next pixel overwrites the fourth byte. Never write beyond RGB. */
   for (; width > 1; --width, src += 4, dst += 3) {
     uint32_t pixel;
@@ -775,15 +846,20 @@ struct snapshot_stats {
 static inline struct luna_snapshot_result snapshot_write_rows(int w, int h, const uint8_t *rgba,
     bool bottom_up, const char *shot, const char *dump, struct snapshot_stats *stats)
 {
-  enum { STRIP = 64 };
+  enum { STRIP_BYTES = 256 * 1024 };
   struct luna_snapshot_result ok = {0};
   if ((!shot && !dump) || w <= 0 || h <= 0 ||
       (size_t)w > SIZE_MAX / 4 / (size_t)h || (unsigned)w > (UINT_MAX - 1) / 3) return ok;
   size_t stride = (size_t)w * 4;
   unsigned rgb = (unsigned)w * 3;
+  /* Limit readback storage independently of resolution. */
+  int rows = STRIP_BYTES / stride;
+  if (!rows) rows = 1;
+  if (rows > 64) rows = 64;
+  if (rows > h || rgba) rows = h;
   /* A GL row has room for the PNG filter and RGB bytes even at width 1.
    * Only caller-owned input needs a separate output row. */
-  uint8_t *scratch = rgba ? malloc((size_t)rgb + 1) : calloc(h < STRIP ? h : STRIP, stride);
+  uint8_t *scratch = rgba ? malloc((size_t)rgb + 1) : calloc(rows, stride);
   if (!scratch) return ok;
 
   struct snapshot_output outputs[2] = {0};
@@ -792,7 +868,7 @@ static inline struct luna_snapshot_result snapshot_write_rows(int w, int h, cons
   if (!same) snapshot_begin(&outputs[1], dump, w, h);
 
   for (int y = 0; y < h && (outputs[0].ok || outputs[1].ok);) {
-    int count = h - y < STRIP ? h - y : STRIP;
+    int count = h - y < rows ? h - y : rows;
     int first = bottom_up ? h - y - count : y;
     if (!rgba) glReadPixels(0, first, w, count, GL_RGBA, GL_UNSIGNED_BYTE, scratch);
     for (int i = 0; i < count; ++i, ++y) {
